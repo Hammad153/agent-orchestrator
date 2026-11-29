@@ -152,8 +152,9 @@ class Conversation:
 
     def _dispatch(self, chat_id: str, ctx: dict, intent: Intent, pending: dict | None, text: str) -> list[Reply]:
         if intent.action == "delegate":
+            awaiting = pending.get("need") if pending and pending["kind"] == "delegate" else None
             draft = dict(pending["draft"]) if pending and pending["kind"] == "delegate" else {}
-            if intent.prompt and draft.get("prompt") and pending.get("need") != "prompt":
+            if intent.prompt and draft.get("prompt") and awaiting != "prompt":
                 draft = {}                      # a new request, not an answer to the open question
             if intent.project or intent.list_index:
                 draft.pop("session", None)      # a newly named target replaces the old one
@@ -167,7 +168,7 @@ class Conversation:
                     draft[key] = getattr(intent, key)
             if intent.continues:
                 draft["continues"] = True
-            if pending and pending.get("need") == "prompt" and not draft.get("prompt") and not draft.get("continues"):
+            if awaiting == "prompt" and not draft.get("prompt") and not draft.get("continues"):
                 draft["prompt"] = text
             return self._advance_delegate(chat_id, ctx, draft, user_text=text)
 
@@ -277,7 +278,7 @@ class Conversation:
     @staticmethod
     def _choices(field_name: str, values: list[str], labels: list[str] | None = None) -> list[list[tuple[str, dict]]]:
         labels = labels or values
-        buttons = [(label, {"field": field_name, "value": value}) for value, label in zip(values, labels)]
+        buttons = [(label, {"field": field_name, "value": value}) for value, label in zip(values, labels, strict=True)]
         return [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
 
     def _advance_delegate(self, chat_id: str, ctx: dict, draft: dict, user_text: str = "") -> list[Reply]:
@@ -434,7 +435,7 @@ class Conversation:
         ctx["project"] = project["name"] if project else None
 
         plan_note = None
-        if continues:
+        if continues and previous is not None:
             # A forecast, worded as one. The card states what really happened once it runs.
             who = views.agent_name(agent)
             if service.resumable_session(session_name, agent, working_dir):
@@ -822,8 +823,8 @@ class Conversation:
             return self._session_card(chat_id, ctx, exact)
         if intent.project:
             project, unknown = self._project_dir(intent.project)
-            if unknown:
-                return unknown
+            if unknown or project is None:
+                return unknown or []
             ctx["project"] = project["name"]
             ctx["session"] = None      # the old session belonged to the old project
             ctx.pop("agent_pinned", None)

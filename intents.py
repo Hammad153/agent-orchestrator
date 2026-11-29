@@ -199,8 +199,8 @@ class ClaudeCliResolver:
 
     def __init__(self, known_agents: list[str], model: str | None = None, timeout: int | None = None):
         self.known_agents = known_agents
-        self.model = model or os.getenv("INTENT_MODEL", "sonnet")
-        self.effort = os.getenv("INTENT_EFFORT", "low")
+        self.model: str = model or os.getenv("INTENT_MODEL") or "sonnet"
+        self.effort: str = os.getenv("INTENT_EFFORT") or "low"
         self.timeout = timeout or int(os.getenv("INTENT_TIMEOUT", "30"))
 
     @staticmethod

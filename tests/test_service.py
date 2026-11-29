@@ -1,6 +1,7 @@
 """Engine tests: real processes are started, stopped and judged."""
 
 import os
+import subprocess
 import threading
 import time
 from unittest import mock
@@ -249,7 +250,7 @@ class ContinuationTests(IsolatedDbTestCase):
 
     def test_nothing_is_ever_appended_to_a_shell_command(self):
         """The confirmed command is exactly what runs — earlier output must never reach /bin/sh."""
-        first = db.add_task("echo '$(touch /tmp/should-never-exist)'", agent="shell", session_id="s")
+        db.add_task("echo '$(touch /tmp/should-never-exist)'", agent="shell", session_id="s")
         service.run_next_task()
         with mock.patch.object(agents.ADAPTERS["shell"], "run", return_value=("", "ok", 0)) as run:
             follow = db.add_task("echo second", agent="shell", session_id="s", continues=True)
@@ -299,7 +300,10 @@ class ProcessTreeTests(IsolatedDbTestCase):
         worker = threading.Thread(target=service.run_next_task, daemon=True)
         worker.start()
         deadline = time.time() + 5
-        find = lambda: __import__("subprocess").run(["pgrep", "-f", marker], capture_output=True, text=True).stdout.split()
+
+        def find():
+            return subprocess.run(["pgrep", "-f", marker], capture_output=True, text=True).stdout.split()
+
         while time.time() < deadline and not find():
             time.sleep(0.1)
         self.assertTrue(find())

@@ -93,7 +93,7 @@ class AgentAdapter(ABC):
         return None
 
     @abstractmethod
-    def run(self, command: str, working_dir: str = None, env: dict | None = None,
+    def run(self, command: str, working_dir: str | None = None, env: dict | None = None,
             on_start: OnStart | None = None, session: SessionPlan | None = None) -> TaskResult:
         ...
 
@@ -132,13 +132,13 @@ class ShellAgent(AgentAdapter):
     def __init__(self, timeout: int = 300):
         self.timeout = timeout
 
-    def run(self, command: str, working_dir: str = None, env: dict | None = None,
+    def run(self, command: str, working_dir: str | None = None, env: dict | None = None,
             on_start: OnStart | None = None, session: SessionPlan | None = None) -> TaskResult:
         ok, err = _validate_working_dir(working_dir)
         if not ok:
-            return "", err, 1
+            return "", err or "", 1
         try:
-            result = _run_process(
+            result = _run_process(  # noqa: S604 - running a shell command is this agent's job
                 command, shell=True, timeout=self.timeout, cwd=working_dir,
                 env=_build_env(env), on_start=on_start,
             )
@@ -152,11 +152,11 @@ class ShellAgent(AgentAdapter):
 class PythonAgent(AgentAdapter):
     name = "python"
 
-    def run(self, command: str, working_dir: str = None, env: dict | None = None,
+    def run(self, command: str, working_dir: str | None = None, env: dict | None = None,
             on_start: OnStart | None = None, session: SessionPlan | None = None) -> TaskResult:
         ok, err = _validate_working_dir(working_dir)
         if not ok:
-            return "", err, 1
+            return "", err or "", 1
         payload = command
         if payload.startswith("python:"):
             payload = payload[len("python:"):]
@@ -169,6 +169,8 @@ class PythonAgent(AgentAdapter):
         try:
             if mod_or_file.endswith(".py"):
                 spec = importlib.util.spec_from_file_location("user_task_module", mod_or_file)
+                if spec is None or spec.loader is None:
+                    return "", f"Cannot load Python file: {mod_or_file}", 1
                 module = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(module)
                 func = getattr(module, func_name)
@@ -195,11 +197,11 @@ class CliAgent(AgentAdapter):
     def _session_args(self, session: SessionPlan | None) -> list[str]:
         return []
 
-    def run(self, command: str, working_dir: str = None, env: dict | None = None,
+    def run(self, command: str, working_dir: str | None = None, env: dict | None = None,
             on_start: OnStart | None = None, session: SessionPlan | None = None) -> TaskResult:
         ok, err = _validate_working_dir(working_dir)
         if not ok:
-            return "", err, 1
+            return "", err or "", 1
         if not shutil.which(self.binary):
             return "", f"CLI not found: {self.binary}", 1
         try:
@@ -286,11 +288,11 @@ class OpencodeAgent(AgentAdapter):
         self.timeout = timeout
         self.args = list(args or [])
 
-    def run(self, command: str, working_dir: str = None, env: dict | None = None,
+    def run(self, command: str, working_dir: str | None = None, env: dict | None = None,
             on_start: OnStart | None = None, session: SessionPlan | None = None) -> TaskResult:
         ok, err = _validate_working_dir(working_dir)
         if not ok:
-            return "", err, 1
+            return "", err or "", 1
         if not shutil.which("opencode"):
             return "", "CLI not found: opencode", 1
 
@@ -331,7 +333,7 @@ def list_adapters() -> list[str]:
     return sorted(ADAPTERS.keys())
 
 
-def run_task_command(agent: str, command: str, working_dir: str = None, env: dict | None = None,
+def run_task_command(agent: str, command: str, working_dir: str | None = None, env: dict | None = None,
                      on_start: OnStart | None = None, session: SessionPlan | None = None) -> TaskResult:
     adapter = get_adapter(agent)
     if adapter is None:

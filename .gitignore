@@ -26,3 +26,7 @@ orchestrator.db
 *.swp
 *.swo
 .DS_Store
+
+# Tool caches
+.mypy_cache/
+.ruff_cache/

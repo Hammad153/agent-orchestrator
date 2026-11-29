@@ -7,6 +7,7 @@ through these functions, so none of them re-implements engine behaviour.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import signal
 import subprocess
@@ -30,6 +31,8 @@ LITERAL_AGENTS = ("shell", "python")
 
 AGENT_PROCESS_NAMES = ("opencode", "claude", "codex")
 
+logger = logging.getLogger(__name__)
+
 # How a continuation actually ran.
 NATIVE = "native"      # the agent resumed its own earlier conversation
 CONTEXT = "context"    # a fresh agent run, with the previous task summarised in the prompt
@@ -51,7 +54,7 @@ def task_state(task: dict) -> str:
 
 def task_title(task: dict, limit: int = 110) -> str:
     """First meaningful line of what was asked."""
-    line = next((l.strip() for l in (task.get("command") or "").splitlines() if l.strip()), "(empty)")
+    line = next((text.strip() for text in (task.get("command") or "").splitlines() if text.strip()), "(empty)")
     line = line.lstrip("#").strip()
     return line if len(line) <= limit else line[: limit - 1].rstrip() + "…"
 
@@ -136,7 +139,7 @@ def resumable_session(session_id: str | None, agent: str | None, working_dir: st
     carried into a different project.
     """
     adapter = agents.get_adapter(agent) if agent else None
-    if not session_id or adapter is None or not adapter.supports_resume:
+    if not session_id or not agent or adapter is None or not adapter.supports_resume:
         return None
     known = db.get_agent_session(session_id, agent)
     if not known or (known.get("working_dir") or None) != (working_dir or None):
@@ -161,7 +164,8 @@ def execute_task(task: dict) -> dict:
     env_raw = task.get("env_vars")
     env = json.loads(env_raw) if env_raw else None
     adapter = agents.get_adapter(agent)
-    tracks_sessions = bool(session_id and adapter is not None and adapter.supports_resume)
+    # The adapter, when this task's conversation should be remembered for later resumes.
+    keeper = adapter if (session_id and adapter is not None and adapter.supports_resume) else None
 
     def run(command: str, plan):
         return agents.run_task_command(
@@ -188,16 +192,16 @@ def execute_task(task: dict) -> dict:
                 plan, mode = agents.SessionPlan(resume_id=native_id), NATIVE
             else:
                 command, mode = command + context_block(task), CONTEXT
-        if plan is None and tracks_sessions:
-            plan = adapter.new_session_plan(_session_title(task))
+        if plan is None and keeper is not None:
+            plan = keeper.new_session_plan(_session_title(task))
         db.set_task_continuation(task_id, mode)
 
         output, response, returncode = run(command, plan)
 
         still_ours = (db.get_task_by_id(task_id) or {}).get("status") == "running"
-        if mode == NATIVE and still_ours and adapter.resume_failed(response, returncode):
+        if mode == NATIVE and keeper is not None and still_ours and keeper.resume_failed(response, returncode):
             # The agent's conversation is gone. Record the real mode, and start fresh.
-            plan = adapter.new_session_plan(_session_title(task))
+            plan = keeper.new_session_plan(_session_title(task))
             db.set_task_continuation(task_id, CONTEXT)
             output, response, returncode = run(task["command"] + context_block(task), plan)
     except Exception as exc:  # an adapter bug must not kill the worker loop
@@ -210,13 +214,14 @@ def execute_task(task: dict) -> dict:
     recorded = db.finish_task(task_id, output=output, response=response, error=_exit_error(returncode))
     # Remember the agent's conversation only for a run that really happened and
     # was not cancelled — after recording, so a slow lookup never delays the result.
-    if recorded and tracks_sessions and plan is not None and returncode in (0, 124):
+    if recorded and keeper is not None and session_id and plan is not None and returncode in (0, 124):
         try:
-            native_id = adapter.session_id_after_run(plan, working_dir)
+            native_id = keeper.session_id_after_run(plan, working_dir)
             if native_id:
                 db.set_agent_session(session_id, agent, working_dir, native_id)
         except Exception:
-            pass   # only costs a later native resume; the fallback still works
+            # Only costs a later native resume; the attach-context fallback still works.
+            logger.exception("Could not record the agent conversation for task %s", task_id)
     return {"recorded": recorded, "returncode": returncode, "output": output, "response": response}
 
 

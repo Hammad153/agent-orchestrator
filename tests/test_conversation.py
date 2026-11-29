@@ -10,6 +10,7 @@ import time
 
 from support import IsolatedDbTestCase, TMP_DIR
 
+import bot_views
 import chat_store
 import conversation as conv_module
 import db
@@ -338,7 +339,8 @@ class ContextControlTests(ConversationTestCase):
     def test_a_shell_follow_up_is_never_a_continuation(self):
         self.conv = Conversation(Scripted(Intent("delegate", agent="shell", project="zerp", prompt="ls"),
                                           Intent("delegate", agent="shell", prompt="pwd", continues=True)), None, AGENTS)
-        self.say("ls"); self.say("pwd")
+        self.say("ls")
+        self.say("pwd")
         self.assertEqual([t["continues"] for t in self.tasks()], [0, 0])
 
     def test_correcting_the_project_moves_a_task_that_has_not_started(self):
@@ -489,8 +491,7 @@ class StatusAndStopTests(ConversationTestCase):
         task_id = db.add_task("exit 4", agent="shell", session_id="zerp", working_dir=self.zerp)
         service.run_next_task()
         self.talk(Intent("help"))
-        watcher = TaskWatcher(self.conv, lambda: CHAT)
-        notice_text = __import__("bot_views").finished_notice(db.get_task_by_id(task_id), "Zerp")
+        notice_text = bot_views.finished_notice(db.get_task_by_id(task_id), "Zerp")
         self.assertIn("exited with an error", notice_text)
         buttons = self.conv.finished_buttons(CHAT, db.get_task_by_id(task_id))
         labels = [b.label for row in buttons for b in row]
@@ -509,7 +510,8 @@ class StatusAndStopTests(ConversationTestCase):
         db.finish_task(task_id, response="\n".join(f"line {i} <tag> & more" for i in range(900)))
         self.talk(Intent("help"))
         [first] = self.conv.handle_callback(CHAT, self.conv._btn(CHAT, "x", do="result", task=task_id).data[2:])
-        import html, re
+        import html
+        import re
         visible = html.unescape(re.sub(r"<[^>]+>", "", first.text))   # Telegram counts the text after parsing markup
         self.assertLess(len(visible.encode("utf-16-le")) // 2, 4096)
         self.assertIn("Part 1 of", first.text)
@@ -596,7 +598,7 @@ class WatcherTests(ConversationTestCase):
         self.assertEqual(self.poll(), [])                      # never announced twice
 
     def test_a_notice_that_could_not_be_sent_is_retried(self):
-        task_id = db.add_task("echo hi", agent="shell")
+        db.add_task("echo hi", agent="shell")
         self.poll()
         service.run_next_task()
         [first] = self.poll(deliver=False)                    # Telegram was unreachable
@@ -605,7 +607,7 @@ class WatcherTests(ConversationTestCase):
         self.assertEqual(self.poll(), [])
 
     def test_one_broken_row_does_not_silence_other_tasks(self):
-        good = db.add_task("echo fine", agent="shell")
+        db.add_task("echo fine", agent="shell")
         self.poll()
         service.run_next_task()
         chat_store.set_watch(987654, "running")              # a watch whose check will blow up
@@ -616,7 +618,7 @@ class WatcherTests(ConversationTestCase):
         self.assertIn("Shell finished", notice.text)
 
     def test_failure_is_announced_as_failure_with_the_end_of_the_output(self):
-        task_id = db.add_task("exit 2", agent="shell")                 # queued from the dashboard
+        db.add_task("exit 2", agent="shell")                           # queued from the dashboard
         self.poll()
         service.run_next_task()
         [notice] = self.poll()
@@ -629,7 +631,7 @@ class WatcherTests(ConversationTestCase):
         db.set_config("bot_last_seen_task_id", "0")
         with db.transaction() as c:
             c.execute("DELETE FROM config WHERE key='bot_last_seen_task_id'")
-        done = db.add_task("echo old", agent="shell")
+        db.add_task("echo old", agent="shell")
         service.run_next_task()
         self.assertEqual(fresh.poll(), [])
         self.assertEqual(fresh.poll(), [])

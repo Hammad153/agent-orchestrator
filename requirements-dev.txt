@@ -1,0 +1,5 @@
+# Development-only tools. Install with: make install-dev
+-r requirements.txt
+ruff==0.17.6
+mypy==2.4.1
+types-requests==2.33.0.20261030

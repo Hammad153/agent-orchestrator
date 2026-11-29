@@ -64,6 +64,24 @@ def build_conversation() -> Conversation:
 conversation = build_conversation()
 
 
+# ----------------------------------------------------------------- updates
+
+
+def _chat_id(update: Update) -> str:
+    """The chat an update belongs to. Every handler here is only registered for chat updates."""
+    chat = update.effective_chat
+    if chat is None:
+        raise RuntimeError("update without a chat")
+    return str(chat.id)
+
+
+async def _reply(update: Update, text: str, **kwargs) -> None:
+    """Answer in the chat the update came from."""
+    message = update.effective_message
+    if message is not None:
+        await message.reply_text(text, **kwargs)
+
+
 # ------------------------------------------------------------------ access
 
 
@@ -92,8 +110,8 @@ def guarded(handler):
             logger.warning("Ignored update from unauthorised chat %s", chat_id)
             if update.callback_query:
                 await update.callback_query.answer("This bot is private.", show_alert=True)
-            elif update.message:
-                await update.message.reply_text("This bot is private.")
+            else:
+                await _reply(update, "This bot is private.")
             return
         if not chat_store.claim_update(f"u:{update.update_id}"):
             logger.info("Skipped duplicate update %s", update.update_id)
@@ -202,7 +220,7 @@ async def _thinking(bot, chat_id: str, work):
 
 
 async def _run(update: Update, context: ContextTypes.DEFAULT_TYPE, work) -> None:
-    chat_id = str(update.effective_chat.id)
+    chat_id = _chat_id(update)
     replies = await _thinking(context.bot, chat_id, work)
     await _send_all(context.bot, chat_id, replies)
 
@@ -212,15 +230,17 @@ async def _run(update: Update, context: ContextTypes.DEFAULT_TYPE, work) -> None
 
 @guarded
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat_id = str(update.effective_chat.id)
-    text = update.message.text or ""
+    chat_id = _chat_id(update)
+    text = (update.effective_message.text if update.effective_message else None) or ""
     await _run(update, context, lambda: conversation.handle_text(chat_id, text))
 
 
 @guarded
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    chat_id = str(update.effective_chat.id)
+    if query is None:
+        return
+    chat_id = _chat_id(update)
     with contextlib.suppress(TelegramError):
         await query.answer()
     data = query.data or ""
@@ -267,33 +287,33 @@ def _parse_task(text: str):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """First /start claims the bot for that chat; after that only allowed chats get in."""
     chat = update.effective_chat
-    chat_id = str(chat.id)
+    chat_id = _chat_id(update)
     chat_type = getattr(chat, "type", None)
     if chat_type == "private" and not _allowed_chats() and chat_store.claim_owner(OWNER_KEY, chat_id):
         logger.warning("Chat %s claimed this bot as its owner", chat_id)
     if not _is_allowed(chat_id, chat_type):
-        await update.message.reply_text("This bot is private.")
+        await _reply(update, "This bot is private.")
         return
-    await update.message.reply_text(
+    await _reply(update, 
         "🤖 <b>Orchestrator is connected.</b>\n\n" + views.HELP_TEXT, parse_mode=ParseMode.HTML
     )
 
 
 @guarded
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(views.HELP_TEXT, parse_mode=ParseMode.HTML)
+    await _reply(update, views.HELP_TEXT, parse_mode=ParseMode.HTML)
 
 
 @guarded
 async def task_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
-        await update.message.reply_text("Usage: /task <agent> [--session <session_id>] [--dir <working_dir>] <command>\n\nOr just tell me in plain words what you need.")
+        await _reply(update, "Usage: /task <agent> [--session <session_id>] [--dir <working_dir>] <command>\n\nOr just tell me in plain words what you need.")
         return
     agent, command, session_id, working_dir = _parse_task(" ".join(context.args))
     if not command:
-        await update.message.reply_text("Please provide a command.")
+        await _reply(update, "Please provide a command.")
         return
-    chat_id = str(update.effective_chat.id)
+    chat_id = _chat_id(update)
     await _run(update, context, lambda: conversation.queue_explicit(chat_id, agent, command, session_id, working_dir))
 
 
@@ -302,7 +322,7 @@ def _intent_command(build):
 
     @guarded
     async def handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-        chat_id = str(update.effective_chat.id)
+        chat_id = _chat_id(update)
         intent = build(context.args or [])
         await _run(update, context, lambda: conversation.run_intent(chat_id, intent))
 
@@ -331,7 +351,7 @@ register_cmd = _intent_command(lambda args: Intent(
 @guarded
 async def sessions_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = context.args or []
-    chat_id = str(update.effective_chat.id)
+    chat_id = _chat_id(update)
     if not args:
         await _run(update, context, lambda: conversation.run_intent(chat_id, Intent("list_sessions")))
         return
@@ -343,33 +363,33 @@ async def sessions_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     sessions = [s for s in get_all_sessions()
                 if s["agent"] == agent_filter and (keyword is None or keyword in s["session_id"].lower())]
     if not sessions:
-        await update.message.reply_text(f"No {agent_filter} sessions" + (f" matching '{keyword}'" if keyword else "") + " found.")
+        await _reply(update, f"No {agent_filter} sessions" + (f" matching '{keyword}'" if keyword else "") + " found.")
         return
     lines = [f"📋 <b>{views.esc(agent_filter)} sessions:</b>"]
     for s in sessions:
         emoji = "⚡" if is_session_busy(s["session_id"]) else "💤"
         lines.append(f"{emoji} <b>{views.esc(s['session_id'])}</b> [{views.esc(s['status'])}] ({s['task_count']} tasks)")
-    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+    await _reply(update, "\n".join(lines), parse_mode=ParseMode.HTML)
 
 
 @guarded
 async def done_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     task_id = _task_id_arg(context.args or [])
     if task_id is None:
-        await update.message.reply_text("Usage: /done <id>")
+        await _reply(update, "Usage: /done <id>")
         return
     task = get_task_by_id(task_id)
     if not task:
-        await update.message.reply_text(f"Task #{task_id} doesn’t exist.")
+        await _reply(update, f"Task #{task_id} doesn’t exist.")
         return
     if task["status"] == "running":
-        await update.message.reply_text(f"Task #{task_id} is still running. Stop it first with /stop {task_id}, or wait for it to finish.")
+        await _reply(update, f"Task #{task_id} is still running. Stop it first with /stop {task_id}, or wait for it to finish.")
         return
     if service.task_state(task) == "completed":
-        await update.message.reply_text(f"Task #{task_id} is already completed.")
+        await _reply(update, f"Task #{task_id} is already completed.")
         return
     complete_task(task_id, output="Marked done by user")
-    await update.message.reply_text(f"✅ Task #{task_id} marked complete.")
+    await _reply(update, f"✅ Task #{task_id} marked complete.")
 
 
 @guarded
@@ -377,9 +397,9 @@ async def check_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Probe whether agents can perform common actions (file writes, package managers, git, network)."""
     agent_name = context.args[0] if context.args else "shell"
     if agent_name not in AGENTS:
-        await update.message.reply_text(f"Unknown agent: {agent_name}. Available: {', '.join(AGENTS)}")
+        await _reply(update, f"Unknown agent: {agent_name}. Available: {', '.join(AGENTS)}")
         return
-    await update.message.reply_text("\n".join(await asyncio.to_thread(_capability_report, agent_name)), parse_mode=ParseMode.HTML)
+    await _reply(update, "\n".join(await asyncio.to_thread(_capability_report, agent_name)), parse_mode=ParseMode.HTML)
 
 
 def _capability_report(agent_name: str) -> list[str]:
@@ -456,6 +476,8 @@ async def _post_shutdown(application: Application) -> None:
 
 
 def build_application() -> Application:
+    if not TELEGRAM_TOKEN:
+        raise RuntimeError("TELEGRAM_BOT_TOKEN environment variable is required")
     application = (
         Application.builder()
         .token(TELEGRAM_TOKEN)
@@ -477,8 +499,6 @@ def build_application() -> Application:
 
 
 def main():
-    if not TELEGRAM_TOKEN:
-        raise RuntimeError("TELEGRAM_BOT_TOKEN environment variable is required")
     init_db()
     chat_store.init()
     application = build_application()

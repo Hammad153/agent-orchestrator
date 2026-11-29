@@ -1,0 +1,30 @@
+# Tool configuration only — this project is run from source, not packaged.
+
+[tool.ruff]
+target-version = "py312"
+line-length = 160
+extend-exclude = [".venv"]
+
+[tool.ruff.lint]
+# Correctness rules, not style: the aim is to catch bugs without reformatting
+# the codebase. F = pyflakes, E4/E7/E9 = import/statement/syntax errors,
+# B = likely bugs, PLE = pylint errors, S = security (see ignores).
+select = ["F", "E4", "E7", "E9", "B", "PLE", "S"]
+ignore = [
+    "S101",  # assert is how tests assert
+    "S603",  # subprocess with a list of arguments is the safe form; this project is built on it
+    "S607",  # agent CLIs are deliberately resolved from PATH
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E402", "S105", "S106", "S108"]   # path setup before imports; dummy passwords and /tmp paths
+"agents.py" = ["S602"]                          # the shell agent's whole purpose is to run a shell command
+
+[tool.mypy]
+python_version = "3.12"
+files = ["agents.py", "app.py", "bot.py", "bot_views.py", "chat_store.py", "conversation.py", "dashboard.py",
+         "db.py", "intents.py", "service.py", "task_watcher.py", "worker.py", "scripts"]
+check_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+no_implicit_optional = true

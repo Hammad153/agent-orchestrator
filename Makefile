@@ -1,4 +1,4 @@
-.PHONY: help install setup run run-worker run-bot run-dashboard stop status clean lint test dev verify-bot
+.PHONY: help install install-dev setup run run-worker run-bot run-dashboard stop status clean compile lint typecheck test check dev verify-bot
 
 # Default target
 help: ## Show this help message
@@ -10,6 +10,9 @@ help: ## Show this help message
 install: ## Create venv and install Python dependencies
 	python3 -m venv .venv
 	.venv/bin/pip install -r requirements.txt
+
+install-dev: ## Add the lint and type-check tools to the venv (not needed to run the app)
+	.venv/bin/pip install -r requirements-dev.txt
 
 setup: install ## First-time setup: copy .env.example to .env if missing
 	@if [ ! -f .env ]; then \
@@ -67,12 +70,22 @@ clean: ## Remove venv, cache, and database
 	rm -rf __pycache__ .venv orchestrator.db
 	@echo "Cleaned up."
 
-lint: ## Check that all Python files compile
+compile: ## Check that all Python files compile (needs nothing installed)
 	python3 -m py_compile db.py worker.py bot.py app.py dashboard.py agents.py service.py conversation.py intents.py chat_store.py task_watcher.py bot_views.py scripts/telegram_preflight.py
 	@echo "All Python files compile OK."
 
-test: lint ## Run the dashboard test suite (isolated DB, worker disabled)
+lint: compile ## Lint with ruff (needs: make install-dev)
+	@test -x .venv/bin/ruff || { echo "ruff is not installed. Run: make install-dev"; exit 1; }
+	.venv/bin/ruff check .
+
+typecheck: ## Static type check with mypy (needs: make install-dev)
+	@test -x .venv/bin/mypy || { echo "mypy is not installed. Run: make install-dev"; exit 1; }
+	.venv/bin/mypy
+
+test: compile ## Run the test suite (isolated DB, worker disabled)
 	.venv/bin/python -m unittest discover -s tests -v
+
+check: lint typecheck test ## Everything before a commit: lint, type check, tests
 
 verify-bot: ## Check the Telegram bot is ready to restart (read-only: never polls or sends)
 	@set -a; . ./.env; set +a; .venv/bin/python scripts/telegram_preflight.py

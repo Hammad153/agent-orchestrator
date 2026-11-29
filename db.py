@@ -97,10 +97,7 @@ def init_db():
         )
 
 
-import json
-
-
-def add_task(command: str, agent: str = "shell", session_id: str = None, working_dir: str = None, env_vars: dict | None = None, parent_task_id: int = None, continues: bool = False) -> int:
+def add_task(command: str, agent: str = "shell", session_id: str | None = None, working_dir: str | None = None, env_vars: dict | None = None, parent_task_id: int | None = None, continues: bool = False) -> int:
     env_json = json.dumps(env_vars) if env_vars else None
     with transaction() as conn:
         cur = conn.execute(
@@ -231,7 +228,7 @@ def cancel_task(task_id: int, output: str) -> dict | None:
         return dict(row)
 
 
-def finish_task(task_id: int, output: str = None, response: str = None, error: str = None) -> bool:
+def finish_task(task_id: int, output: str | None = None, response: str | None = None, error: str | None = None) -> bool:
     """Record a worker's result — only if the task is still running.
 
     Returns False when the task was cancelled or marked done in the meantime,
@@ -247,7 +244,7 @@ def finish_task(task_id: int, output: str = None, response: str = None, error: s
         return cur.rowcount == 1
 
 
-def complete_task(task_id: int, output: str = None, response: str = None, error: str = None):
+def complete_task(task_id: int, output: str | None = None, response: str | None = None, error: str | None = None):
     status = "failed" if error else "completed"
     with transaction() as conn:
         conn.execute(
@@ -297,7 +294,7 @@ def is_session_busy(session_id: str) -> bool:
         return row is not None
 
 
-def register_session(session_id: str, agent: str = "opencode", note: str = None):
+def register_session(session_id: str, agent: str = "opencode", note: str | None = None):
     """Manually register an existing session that was started outside this orchestrator."""
     with transaction() as conn:
         conn.execute(
@@ -355,7 +352,7 @@ def get_task_counts() -> dict[str, int]:
     """Return {state: count} across every task (cancelled split out of failed)."""
     with transaction() as conn:
         rows = conn.execute(
-            f"SELECT {_STATE_SQL} AS state, COUNT(*) AS n FROM tasks GROUP BY state"
+            f"SELECT {_STATE_SQL} AS state, COUNT(*) AS n FROM tasks GROUP BY state"  # noqa: S608 - built from a constant
         ).fetchall()
         return {r["state"]: r["n"] for r in rows}
 
@@ -393,7 +390,7 @@ def get_agent_stats() -> dict[str, dict]:
             FROM tasks
             WHERE status != 'registered'
             GROUP BY agent
-            """
+            """  # noqa: S608 - built from a constant
         ).fetchall()
         return {r["agent"]: dict(r) for r in rows}
 

@@ -34,7 +34,8 @@ def telegram(token: str, method: str) -> dict:
 
 def main() -> int:
     token = os.getenv("TELEGRAM_BOT_TOKEN")
-    if not check("TELEGRAM_BOT_TOKEN is set", bool(token), "" if token else "add it to .env"):
+    check("TELEGRAM_BOT_TOKEN is set", bool(token), "" if token else "add it to .env")
+    if not token:
         return 1
 
     # 1. The new code imports and wires up every handler.
@@ -63,7 +64,7 @@ def main() -> int:
         check("Telegram accepts the token", bool(me.get("ok")), f"@{me['result']['username']}" if me.get("ok") else str(me.get("description")))
         hook = telegram(token, "getWebhookInfo")
         url = (hook.get("result") or {}).get("url", "")
-        check("No webhook is set (the bot uses polling)", hook.get("ok") and not url,
+        check("No webhook is set (the bot uses polling)", bool(hook.get("ok")) and not url,
               "polling will work" if not url else "a webhook is set; the bot removes it when it starts polling")
         pending = (hook.get("result") or {}).get("pending_update_count", 0)
         print(f"INFO  {pending} update(s) waiting at Telegram" + (" — they will be delivered to the bot when it next polls" if pending else ""))

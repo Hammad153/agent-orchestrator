@@ -41,7 +41,7 @@ def message_update(update_id, chat_id, text, fake_bot, chat_type="private"):
 
     message = SimpleNamespace(text=text, reply_text=reply_text)
     update = SimpleNamespace(update_id=update_id, effective_chat=SimpleNamespace(id=int(chat_id), type=chat_type),
-                             message=message, callback_query=None)
+                             message=message, effective_message=message, callback_query=None)
     return update, SimpleNamespace(bot=fake_bot, args=[]), replies
 
 
@@ -169,7 +169,8 @@ class DeliveryTests(BotTestCase):
         async def answer(*args, **kwargs):
             answered.append(True)
 
-        update = SimpleNamespace(update_id=12, effective_chat=SimpleNamespace(id=int(OWNER), type="private"), message=None,
+        update = SimpleNamespace(update_id=12, effective_chat=SimpleNamespace(id=int(OWNER), type="private"),
+                                 message=None, effective_message=None,
                                  callback_query=SimpleNamespace(data=f"r:{ref}", answer=answer))
         self.run_async(bot.on_button(update, SimpleNamespace(bot=self.fake, args=[])))
         self.assertEqual(answered, [True])
@@ -219,6 +220,8 @@ class DeliveryTests(BotTestCase):
     def test_application_registers_every_command_and_the_text_handler(self):
         with mock.patch.object(bot, "TELEGRAM_TOKEN", "123456:TEST-TOKEN-not-real"):
             application = bot.build_application()
+        with mock.patch.object(bot, "TELEGRAM_TOKEN", None), self.assertRaises(RuntimeError):
+            bot.build_application()
         handlers = application.handlers[0]
         commands = {c for h in handlers if hasattr(h, "commands") for c in h.commands}
         self.assertTrue({"start", "task", "sessions", "status", "processes", "register", "check", "done", "agents", "stop", "help"} <= commands)

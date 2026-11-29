@@ -567,6 +567,18 @@ Follow-ups build a chain you can trace from any task's detail page:
 
 ---
 
+## Development checks
+
+```bash
+make test          # the test suite (needs only what `make install` gives you)
+make install-dev   # once: adds ruff and mypy to the venv
+make check         # lint + type check + tests — run before committing
+```
+
+`make lint` runs [ruff](https://docs.astral.sh/ruff/) with correctness and security rules (not style), and `make typecheck` runs [mypy](https://mypy-lang.org/). Both are configured in `pyproject.toml`. They are development tools only: running the orchestrator never needs them.
+
+---
+
 ## Running as a background service (systemd, Linux)
 
 If you want the worker and bot to run continuously:

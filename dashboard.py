@@ -62,7 +62,7 @@ if not DASHBOARD_PASSWORD:
 
 def _is_authorized() -> bool:
     auth = request.authorization
-    return bool(auth) and auth.password == DASHBOARD_PASSWORD
+    return auth is not None and auth.password == DASHBOARD_PASSWORD
 
 
 def _unauthorized():
@@ -339,4 +339,6 @@ def api_agents():
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.getenv("PORT", "5000")), debug=False)
+    # Listens on every interface on purpose: the dashboard is opened from a phone
+    # over the LAN / Tailscale, and every route requires the dashboard password.
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", "5000")), debug=False)  # noqa: S104

@@ -218,7 +218,9 @@ def match_names(reference: str, names: list[str]) -> list[str]:
 
 
 def is_usable_dir(path: str | None) -> bool:
-    return bool(path) and os.path.isabs(path) and os.path.isdir(path)
+    if not path:
+        return False
+    return os.path.isabs(path) and os.path.isdir(path)
 
 
 def save_project(name: str, working_dir: str, default_agent: str | None = None) -> None:
