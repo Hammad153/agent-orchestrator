@@ -1,9 +1,12 @@
-import time
+import html
 import os
+import time
+
 import requests
 
-from db import get_pending_task, complete_task, get_config
-from agents import run_task_command, list_adapters
+import service
+from agents import list_adapters
+from db import get_config
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", "5"))
@@ -27,40 +30,36 @@ def send_telegram(text: str):
         print(f"Failed to send Telegram notification: {exc}")
 
 
-import json
+BOT_HEARTBEAT_KEY = "bot_notifier_heartbeat"
+BOT_STALE_SECONDS = 30
 
 
-def run_task(task: dict):
-    task_id = task["id"]
-    command = task["command"]
-    agent = task.get("agent", "shell")
-    working_dir = task.get("working_dir")
-    env_raw = task.get("env_vars")
-    env = json.loads(env_raw) if env_raw else None
-    print(f"[Worker] Running task #{task_id} [{agent}]: {command}")
+def bot_is_notifying() -> bool:
+    """True while bot.py is running: it then sends richer, deduplicated updates itself."""
+    raw = get_config(BOT_HEARTBEAT_KEY)
     try:
-        output, response, returncode = run_task_command(agent, command, working_dir=working_dir, env=env)
-        complete_task(task_id, output=output, response=response)
+        return bool(raw) and time.time() - float(raw) < BOT_STALE_SECONDS
+    except ValueError:
+        return False
 
-        status = "✅ Completed" if returncode == 0 else "❌ Failed"
-        body = response or output or "(no output)"
-        send_telegram(
-            f"{status} Task #{task_id} [{agent}]\n"
-            f"<b>{command}</b>\n\n"
-            f"<code>{body[:1500]}</code>"
-        )
-    except Exception as exc:
-        complete_task(task_id, error=str(exc))
-        send_telegram(f"💥 Task #{task_id} [{agent}] error: {exc}")
+
+def notify_finished(task: dict, result: dict):
+    """Fallback notification for when the Telegram bot process is not running."""
+    if bot_is_notifying():
+        return
+    status = "✅ Completed" if result["returncode"] == 0 else "❌ Failed"
+    body = result["response"] or result["output"] or "(no output)"
+    send_telegram(
+        f"{status} Task #{task['id']} [{task.get('agent', 'shell')}]\n"
+        f"<b>{html.escape(task['command'][:300])}</b>\n\n"
+        f"<code>{html.escape(body[:1500])}</code>"
+    )
 
 
 def main():
     print(f"[Worker] Started. Agents: {', '.join(list_adapters())}. Polling every {POLL_INTERVAL}s...")
     while True:
-        task = get_pending_task()
-        if task:
-            run_task(task)
-        else:
+        if not service.run_next_task(on_finished=notify_finished):
             time.sleep(POLL_INTERVAL)
 
 

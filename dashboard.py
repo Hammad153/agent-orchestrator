@@ -15,6 +15,7 @@ from flask import Flask, abort, jsonify, render_template, request
 
 import agents as agent_registry
 import app as background
+import service
 from db import (
     SessionBusyError,
     TaskRunningError,
@@ -306,8 +307,8 @@ def api_mark_done(task_id):
 @app.route("/api/task/<int:task_id>/cancel", methods=["POST"])
 @require_auth
 def api_cancel(task_id):
-    complete_task(task_id, output="Cancelled by user", error="cancelled")
-    return jsonify({"ok": True})
+    outcome = service.stop_task(task_id)
+    return jsonify({"ok": True, "outcome": outcome})
 
 
 @app.route("/api/sessions")

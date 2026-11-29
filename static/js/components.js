@@ -55,7 +55,7 @@ export async function cancelTask(task) {
   const ok = await confirmDialog({
     title: `Cancel task #${task.id}?`,
     body: running
-      ? 'This marks the task as cancelled. The agent process that is already running is not interrupted and may still finish its work.'
+      ? 'This stops the agent process and marks the task cancelled. Changes it already made on disk stay as they are.'
       : 'It will be removed from the queue and never run.',
     confirmLabel: 'Cancel task',
     cancelLabel: 'Keep it',

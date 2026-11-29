@@ -56,7 +56,7 @@ class InvocationTests(unittest.TestCase):
     def test_cli_agent_separates_the_prompt_from_its_flags(self):
         agent = agents.CliAgent("claude", "claude", ["-p", "--allowedTools", "Bash,Edit"])
         with mock.patch("agents.shutil.which", return_value="/usr/bin/claude"), \
-                mock.patch("agents.subprocess.run", return_value=_completed()) as run:
+                mock.patch("agents._run_process", return_value=_completed()) as run:
             output, response, code = agent.run("--help me refactor")
         self.assertEqual(run.call_args.args[0], ["claude", "-p", "--allowedTools", "Bash,Edit", "--", "--help me refactor"])
         self.assertEqual((output, response, code), ("done", "done", 0))
@@ -64,18 +64,66 @@ class InvocationTests(unittest.TestCase):
     def test_opencode_passes_its_permission_args(self):
         agent = agents.OpencodeAgent(args=["--auto"])
         with mock.patch("agents.shutil.which", return_value="/usr/bin/opencode"), \
-                mock.patch("agents.subprocess.run", return_value=_completed()) as run:
+                mock.patch("agents._run_process", return_value=_completed()) as run:
             agent.run("fix the tests")
         self.assertEqual(run.call_args.args[0], ["opencode", "run", "--auto", "--", "fix the tests"])
 
     def test_timeout_is_reported_instead_of_returning_nothing(self):
         agent = agents.CliAgent("claude", "claude", ["-p"], timeout=5)
         with mock.patch("agents.shutil.which", return_value="/usr/bin/claude"), \
-                mock.patch("agents.subprocess.run", side_effect=subprocess.TimeoutExpired("claude", 5)):
+                mock.patch("agents._run_process", side_effect=subprocess.TimeoutExpired("claude", 5)):
             output, response, code = agent.run("long task")
         self.assertEqual((output, code), ("", 124))
         self.assertIn("Timed out", response)
         self.assertIn("CLAUDE_TIMEOUT", response)
+
+
+class NativeSessionTests(unittest.TestCase):
+    def run_claude(self, plan):
+        agent = agents.ClaudeAgent("claude", "claude", ["-p"])
+        with mock.patch("agents.shutil.which", return_value="/usr/bin/claude"), \
+                mock.patch("agents._run_process", return_value=_completed()) as run:
+            agent.run("do it", session=plan)
+        return run.call_args.args[0]
+
+    def test_claude_starts_a_named_conversation_then_resumes_it(self):
+        agent = agents.ClaudeAgent("claude", "claude", ["-p"])
+        plan = agent.new_session_plan("title")
+        self.assertEqual(self.run_claude(plan), ["claude", "-p", "--session-id", plan.new_id, "--", "do it"])
+        self.assertEqual(agent.session_id_after_run(plan, None), plan.new_id)
+        resume = agents.SessionPlan(resume_id=plan.new_id)
+        self.assertEqual(self.run_claude(resume), ["claude", "-p", "--resume", plan.new_id, "--", "do it"])
+        self.assertEqual(self.run_claude(None), ["claude", "-p", "--", "do it"])
+
+    def test_claude_recognises_a_missing_conversation(self):
+        agent = agents.ClaudeAgent("claude", "claude", ["-p"])
+        self.assertTrue(agent.resume_failed("No conversation found with session ID: abc", 1))
+        self.assertFalse(agent.resume_failed("No conversation found with session ID: abc", 0))
+        self.assertFalse(agent.resume_failed("tests failed", 1))
+        # a run that did real work and merely mentions the phrase must not be repeated
+        self.assertFalse(agent.resume_failed("Edited 4 files.\nNo conversation found in the logs I checked.", 1))
+
+    def test_opencode_finds_its_session_by_title_and_folder_and_never_guesses(self):
+        agent = agents.OpencodeAgent(args=["--auto"])
+        rows = [{"id": "ses_a", "title": "fix · orchestrator #7", "directory": "/srv/app"},
+                {"id": "ses_b", "title": "fix · orchestrator #7", "directory": "/srv/other"},
+                {"id": "ses_c", "title": "something else", "directory": "/srv/app"}]
+        plan = agent.new_session_plan("fix · orchestrator #7")
+        with mock.patch.object(agent, "_sessions", return_value=rows):
+            self.assertEqual(agent.session_id_after_run(plan, "/srv/app"), "ses_a")
+            self.assertTrue(agent.can_resume("ses_c", "/srv/app"))
+            self.assertFalse(agent.can_resume("ses_gone", "/srv/app"))   # a missing id would hang the CLI
+        with mock.patch.object(agent, "_sessions", return_value=rows + [dict(rows[0], id="ses_dup")]):
+            self.assertIsNone(agent.session_id_after_run(plan, "/srv/app"))
+
+    def test_opencode_passes_title_or_session(self):
+        agent = agents.OpencodeAgent(args=["--auto"])
+        with mock.patch("agents.shutil.which", return_value="/usr/bin/opencode"), \
+                mock.patch("agents._run_process", return_value=_completed()) as run:
+            agent.run("go", session=agents.SessionPlan(title="t"))
+            agent.run("go", session=agents.SessionPlan(resume_id="ses_a"))
+        self.assertEqual(run.call_args_list[0].args[0], ["opencode", "run", "--auto", "--title", "t", "--", "go"])
+        self.assertEqual(run.call_args_list[1].args[0], ["opencode", "run", "--auto", "--session", "ses_a", "--", "go"])
 
 
 if __name__ == "__main__":

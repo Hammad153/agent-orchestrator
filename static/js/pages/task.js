@@ -118,8 +118,10 @@ function details(task) {
       : h('span', { class: 'faint' }, 'Orchestrator default')),
     item('Queued', formatClock(created), created && created.toLocaleString()),
     done && item('Finished', formatClock(done), done.toLocaleString()),
-    took != null && item('Elapsed', formatDuration(took), 'From queued to finished, including time spent waiting in the queue'),
+    took != null && item('Ran for', formatDuration(took), task.started_at ? 'From start to finish' : 'From queued to finished (no start time was recorded for this task)'),
     isActive(task) && created && item('Waiting', h('span', { dataset: { since: created.getTime() } }, formatDuration(Date.now() - created)), 'Time since this task was queued'),
+    task.continuation === 'native' && item('Continued', 'Resumed the agent’s own conversation', 'The agent picked up its earlier session, with its full memory of it'),
+    task.continuation === 'context' && item('Continued', 'Fresh run with context', 'A new agent session; the previous task’s request and the end of its output were attached to the prompt'),
     env.length > 0 && item('Environment', h('span', { class: 'env-keys' }, env.map((key) => h('span', { class: 'chip' }, h('span', {}, key)))), 'Values are hidden'));
 }
 

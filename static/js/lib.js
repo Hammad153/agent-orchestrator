@@ -165,9 +165,9 @@ export function shortPath(path, max = 34) {
   return `…/${parts.slice(-2).join('/')}`;
 }
 
-/** Time from queued to finished. There is no separate "started" timestamp. */
+/** Run time: start → finish. Older tasks have no start time, so they count from queueing. */
 export function elapsed(task) {
-  const start = parseTs(task.created_at);
+  const start = parseTs(task.started_at) || parseTs(task.created_at);
   const end = parseTs(task.completed_at);
   return start && end ? end - start : null;
 }

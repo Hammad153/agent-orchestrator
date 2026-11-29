@@ -215,16 +215,21 @@ Open your bot's chat and send:
 /task shell ls -la
 ```
 
-You should receive:
-```
-✅ Task #1 [shell] Completed
-<b>ls -la</b>
+The bot replies with a status card that updates itself as the task runs, then a separate notice with the result:
 
-<code>total 12
-drwxrwxr-x  2 user user 4096 ...
-...
-</code>
 ```
+✅ Shell finished · #1
+
+Task: ls -la
+
+Ran for 0s.
+
+Result:
+total 12
+drwxrwxr-x  2 user user 4096 ...
+```
+
+You can also just write what you want — see *Talking to the bot* below.
 
 ### Via web dashboard
 
@@ -237,37 +242,72 @@ drwxrwxr-x  2 user user 4096 ...
 
 ---
 
-## Task format reference
+## Talking to the bot
 
-### Telegram commands
+You don't need commands. Message the bot the way you would message a colleague:
+
+| You say | What happens |
+|---------|--------------|
+| "Ask Claude to review the API in Zerp" | Queues the task for Claude in the Zerp folder and shows a live status message |
+| "Also fix the failing tests" | Queues a follow-up in the same session, with the previous result attached as context |
+| "Continue where we stopped" | Continues the session you were last working in |
+| "Show my sessions" → "continue the second one" | Lists sessions with buttons; ordinals refer to the list just shown |
+| "What's running?" / "Is OpenCode still working?" | Shows what is running, queued and recently finished |
+| "What did it say?" | Shows the result of the task you were last looking at |
+| "Stop the current task" / "stop the one working on Zerp" | Asks you to confirm, then terminates that agent process |
+| "Switch to IngestLMS" / "use Codex from now on" | Changes what your next messages refer to. A named agent stays the default until you name another; the shell is never a default |
+| "No, I meant IngestLMS" | Redoes your last request there. A task that hasn't started is moved; a running one is only stopped if you say so |
+| "Add a project called Atlas at /home/me/atlas" | Remembers the folder so you can just say "in Atlas" from then on |
+| "Register this OpenCode session" | Lists agent programs running on the machine to pick from |
+
+**What it remembers.** The project, session and agent you last worked with (for six hours), and the last list it showed you. Projects are learned automatically from folders your tasks have run in.
+
+**When it asks instead of acting.** If it can't tell which project, agent or session you mean — nothing named and no recent context — it asks with buttons rather than guessing. A name that only *resembles* an existing session or project is offered as a choice, never assumed. It never switches agent unless you name one, and it never picks `shell` or `python` on its own.
+
+**Shell commands are confirmed.** When you ask in plain words for something to be run with the shell, the bot shows you the exact command and the folder and waits for you to tap **Run it**. A command you type out exactly (or send with `/task shell …`) runs without the extra step.
+
+**Live updates.** The message confirming a task is edited in place as the task goes from queued to running to finished, with its running time. When it ends you get a separate notification with the start of the result. A failure says what went wrong and what you can do, with **Retry** and **Continue** buttons. Long results are read in parts ("Next part 2/4"). Tasks queued from the dashboard are announced too.
+
+**Dashboard links.** Set `DASHBOARD_URL` in `.env` to the address your phone uses (for example `http://100.64.0.1:5000`) and task and session messages get an "Open in dashboard" button.
+
+**How it understands you.** Messages are interpreted by the `claude` CLI on your machine, with every tool disabled and its answer checked against a fixed list of actions — it can only *interpret*, never run anything. Expect a reply in about 5–8 seconds; very short read-only requests ("sessions", "what's running?") are answered instantly without it. If the `claude` CLI is missing or fails, the bot falls back to a small set of fixed phrases and otherwise offers buttons. Set `INTENT_RESOLVER=rules` to turn the language model off.
+
+**Who can use it.** Only the private chat that first sent `/start`. Everyone else — and every group chat — gets "This bot is private." To allow more private chats, list their ids in `TELEGRAM_ALLOWED_CHAT_IDS`. If you are setting the bot up fresh, send `/start` yourself straight away: the first private chat to do so becomes the owner.
+
+**Good to know**
+
+- **"Continue" really continues, where the agent supports it.** Claude and OpenCode resume their own earlier conversation in that session, with full memory of it. That needs the same agent, the same session and the same folder. Otherwise — Codex, a different agent taking over, or a conversation the agent no longer has — the task starts a fresh agent run with the previous task's request and the end of its output attached. The bot tells you which of the two happened; the message says "resumed its own earlier conversation" only when it did.
+- A session's first task under this version starts a new agent conversation, so sessions that existed before the upgrade continue with attached context the first time.
+- For the `shell` agent, say the command itself ("use the shell to run `git status` in Zerp").
+- Stopping a task terminates the agent immediately; anything it already changed on disk stays.
+- Only one task runs at a time per session and per folder, even with several workers, so two agents never edit the same project at once. Others wait their turn.
+
+## Commands (still available)
+
+Everything above also works as an explicit command, for when you want exact control:
 
 ```
-/task <agent> [--session <session_id>] [--dir <working_dir>] [--env KEY=val,KEY2=val2] <command>
+/task <agent> [--session <session_id>] [--dir <working_dir>] <command>
 
 /task shell ls -la
-/task shell --session my-session ls -la
 /task shell --dir /home/devahmad/Desktop/preserve pytest tests/
-/task claude write a python script that reads a CSV file
 /task claude --session project-alpha --dir /home/devahmad/projects/project-alpha write a python script
-/task claude --env NODE_ENV=production,API_KEY=xxx --dir /home/devahmad/Desktop/preserve check uncommitted files
-/task codex explain how this function works
 /task opencode --session preserve-session-1 --dir /home/devahmad/Desktop/preserve check if refactor is done
 /task python:my_tasks.hello
-/task python:./scripts/process.py:run
-/task agents        # list available agents
-/status             # show recent tasks
-/sessions           # list all sessions
-/sessions <agent>   # filter sessions by agent (e.g. opencode, claude, codex)
-/sessions <agent> <keyword>   # filter sessions by agent + keyword
-/sessions <session_id>   # detail view for a specific session
-/processes          # show running agent processes on this machine
+/status             # what is running, queued and recently finished
+/sessions           # list sessions (with buttons)
+/sessions <agent> [keyword]   # filter sessions by agent, optionally by keyword
+/sessions <session_id>        # one session
+/processes          # agent programs running on this machine
 /register <session_id> [agent]   # register an existing session
-/check [agent]      # probe agent capabilities (file writes, package managers, git, network)
+/projects           # known project folders
+/stop [id]          # stop or cancel a task (asks to confirm)
+/check [agent]      # probe agent capabilities
 /done 3             # mark task #3 complete
-/task cancel 3      # cancel task #3 (not yet implemented via Telegram)
+/agents             # list available agents
 ```
 
-If you omit the agent, it defaults to `shell`.
+If you omit the agent in `/task`, it defaults to `shell`.
 
 ### Python tasks
 
@@ -503,7 +543,7 @@ Press **New task** (or `C`) anywhere. Enter a command or prompt, pick an agent, 
 | **Follow up** | Queues a new task linked to this one (`parent_task_id`), starting from the same agent, session and directory |
 | **Run again** | Opens the composer with the same command, agent, session, directory and environment |
 | **Mark done** | Marks a task completed by hand, replacing its recorded output |
-| **Cancel** | Removes a queued task from the queue. For a task that is already running it only marks it cancelled — the agent process is not interrupted |
+| **Cancel** | Removes a queued task from the queue, or terminates the agent process of a running one. Changes already made on disk stay |
 | **Delete** (task) | On a task's page, or the trash icon on any task row. Removes that one task; its session and the session's other tasks stay. Refused while it is running. Follow-ups are kept and re-attached to the deleted task's parent |
 | **Delete session** | On a session's page or the Sessions list. Permanently deletes every task in the session (prompts and results). Refused while a task in it is running; queued tasks are removed and never run. Files agents changed on disk are untouched |
 
@@ -520,8 +560,9 @@ Follow-ups build a chain you can trace from any task's detail page:
 ### Things to know
 
 - **Results are not streamed.** A task's output appears when the agent finishes.
-- **"Elapsed" is queued → finished.** There is no separate start timestamp, so it includes time spent waiting in the queue.
-- **A non-zero exit code is still recorded as "Completed".** Only an exception inside the worker, or a cancel, produces a failed/cancelled task. Read the result to confirm an agent actually succeeded.
+- **A task fails when its agent exits with an error.** A non-zero exit code or a timeout is recorded as failed, with the error output attached.
+- **A task whose agent process disappears** (worker stopped, machine restarted) is marked failed as "Interrupted" by the next idle worker or the Telegram bot, about a minute after its worker stops vouching for it.
+- **Stopping a task kills the agent and everything it started** in the same process group. A program that deliberately detaches itself into its own session (a daemon) can outlive it.
 - Keyboard: `C` new task, `/` focus search, `Esc` close a dialog.
 
 ---
@@ -617,7 +658,15 @@ orchestrator.db
 agent-orchestrator/
 ├── agents.py       # Agent adapter registry (shell, python, claude, codex, opencode)
 ├── app.py          # Background worker loop for dashboard
-├── bot.py          # Telegram bot (receives commands)
+├── bot.py          # Telegram transport: access control, duplicate protection, sending
+├── conversation.py # Conversation engine: context, clarification, routing to actions
+├── intents.py      # Message → validated intent (claude CLI, with a rules fallback)
+├── bot_views.py    # Telegram message text
+├── task_watcher.py # Turns real task state changes into Telegram updates
+├── chat_store.py   # Chat context, button payloads, projects
+├── service.py      # Runs, stops and judges tasks (shared by workers, dashboard, bot)
+├── scripts/telegram_preflight.py  # Read-only readiness check (`make verify-bot`)
+├── docs/TELEGRAM_VERIFICATION.md  # What to check in Telegram after a restart
 ├── dashboard.py    # Flask web dashboard: page routes, JSON API, auth
 ├── templates/      # Page shells (base layout, composer dialog, icons)
 ├── static/css/     # tokens.css (design tokens), app.css (components), views.css (pages)

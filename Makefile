@@ -1,4 +1,4 @@
-.PHONY: help install setup run run-worker run-bot run-dashboard stop status clean lint test dev
+.PHONY: help install setup run run-worker run-bot run-dashboard stop status clean lint test dev verify-bot
 
 # Default target
 help: ## Show this help message
@@ -68,8 +68,11 @@ clean: ## Remove venv, cache, and database
 	@echo "Cleaned up."
 
 lint: ## Check that all Python files compile
-	python3 -m py_compile db.py worker.py bot.py app.py dashboard.py agents.py
+	python3 -m py_compile db.py worker.py bot.py app.py dashboard.py agents.py service.py conversation.py intents.py chat_store.py task_watcher.py bot_views.py scripts/telegram_preflight.py
 	@echo "All Python files compile OK."
 
 test: lint ## Run the dashboard test suite (isolated DB, worker disabled)
 	.venv/bin/python -m unittest discover -s tests -v
+
+verify-bot: ## Check the Telegram bot is ready to restart (read-only: never polls or sends)
+	@set -a; . ./.env; set +a; .venv/bin/python scripts/telegram_preflight.py

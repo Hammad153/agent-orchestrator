@@ -8,19 +8,13 @@ queued command is ever executed by these tests.
 
 import base64
 import os
-import sys
 import tempfile
 import unittest
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-import db  # noqa: E402
-
-# Point at a throwaway database before anything calls init_db().
-_TMP_DIR = tempfile.mkdtemp(prefix="orchestrator-test-")
-db.DB_PATH = os.path.join(_TMP_DIR, "bootstrap.db")
+from support import TMP_DIR as _TMP_DIR
 
 import app as background  # noqa: E402
+import db  # noqa: E402
 
 background.start_background_worker = lambda: None  # never run queued commands
 

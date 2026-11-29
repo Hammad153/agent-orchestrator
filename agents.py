@@ -6,19 +6,95 @@ import subprocess
 import importlib.util
 import os
 import shlex
+import json
 import shutil
+import signal
+import uuid
 from abc import ABC, abstractmethod
-from typing import Tuple
+from dataclasses import dataclass
+from typing import Callable, Tuple
 
 # (output, response, returncode)
 TaskResult = Tuple[str, str, int]
 
+# Called with the agent's process id as soon as it starts.
+OnStart = Callable[[int], None]
+
+
+@dataclass(frozen=True)
+class SessionPlan:
+    """How a run relates to the agent's own conversation history.
+
+    resume_id: continue this existing native conversation.
+    new_id / title: start a new one that can be found again afterwards.
+    """
+    resume_id: str | None = None
+    new_id: str | None = None
+    title: str | None = None
+
+
+def kill_process_group(pid: int) -> None:
+    """Terminate a process started by _run_process, and everything it spawned."""
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _run_process(cmd, *, timeout: int, cwd: str | None, env: dict, shell: bool = False,
+                 on_start: OnStart | None = None) -> subprocess.CompletedProcess:
+    """Run a command in its own process group and report its pid via on_start.
+
+    The separate group is what makes a task stoppable: the agent and any
+    children it spawns can be signalled together.
+    """
+    proc = subprocess.Popen(
+        cmd, shell=shell, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        stdin=subprocess.DEVNULL,   # unattended: an agent must never sit waiting for input
+        cwd=cwd, env=env, start_new_session=True,
+    )
+    if on_start:
+        on_start(proc.pid)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        kill_process_group(proc.pid)
+        proc.communicate()
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
+def _combine(result: subprocess.CompletedProcess) -> str:
+    """Text to show for a finished process; failures include what went to stderr."""
+    output = result.stdout or ""
+    if result.returncode != 0 and result.stderr:
+        return (output.rstrip() + "\n" + result.stderr.strip()).strip()
+    return output
+
 
 class AgentAdapter(ABC):
     name: str = "base"
+    supports_resume: bool = False   # can it continue its own earlier conversation?
+
+    def new_session_plan(self, title: str) -> SessionPlan | None:
+        """A plan for a fresh conversation that can be resumed later. None if unsupported."""
+        return None
+
+    def can_resume(self, native_id: str, working_dir: str | None) -> bool:
+        """Is this native conversation still there to be resumed?"""
+        return False
+
+    def resume_failed(self, response: str, returncode: int) -> bool:
+        """Did a resume attempt fail because the conversation no longer exists?"""
+        return False
+
+    def session_id_after_run(self, plan: SessionPlan, working_dir: str | None) -> str | None:
+        """The native conversation id this run used or created, if it can be determined."""
+        return None
 
     @abstractmethod
-    def run(self, command: str, working_dir: str = None, env: dict | None = None) -> TaskResult:
+    def run(self, command: str, working_dir: str = None, env: dict | None = None,
+            on_start: OnStart | None = None, session: SessionPlan | None = None) -> TaskResult:
         ...
 
 
@@ -46,7 +122,7 @@ def _validate_working_dir(working_dir: str | None) -> tuple[bool, str | None]:
 def _timeout_message(agent: str, timeout: int) -> str:
     return (
         f"Timed out: {agent} was stopped after {timeout}s and its output was lost. "
-        f"Raise {agent.upper()}_TIMEOUT in .env for longer tasks."
+        f"Raise {'TASK' if agent == 'shell' else agent.upper()}_TIMEOUT in .env for longer tasks."
     )
 
 
@@ -56,25 +132,19 @@ class ShellAgent(AgentAdapter):
     def __init__(self, timeout: int = 300):
         self.timeout = timeout
 
-    def run(self, command: str, working_dir: str = None, env: dict | None = None) -> TaskResult:
+    def run(self, command: str, working_dir: str = None, env: dict | None = None,
+            on_start: OnStart | None = None, session: SessionPlan | None = None) -> TaskResult:
         ok, err = _validate_working_dir(working_dir)
         if not ok:
             return "", err, 1
         try:
-            result = subprocess.run(
-                command,
-                shell=True,
-                capture_output=True,
-                text=True,
-                timeout=self.timeout,
-                cwd=working_dir,
-                env=_build_env(env),
+            result = _run_process(
+                command, shell=True, timeout=self.timeout, cwd=working_dir,
+                env=_build_env(env), on_start=on_start,
             )
-            output = result.stdout or ""
-            error = result.stderr if result.returncode != 0 else None
-            return output, output, result.returncode
+            return result.stdout or "", _combine(result), result.returncode
         except subprocess.TimeoutExpired:
-            return "", "", 124
+            return "", _timeout_message(self.name, self.timeout), 124
         except Exception as exc:
             return "", str(exc), 1
 
@@ -82,7 +152,8 @@ class ShellAgent(AgentAdapter):
 class PythonAgent(AgentAdapter):
     name = "python"
 
-    def run(self, command: str, working_dir: str = None, env: dict | None = None) -> TaskResult:
+    def run(self, command: str, working_dir: str = None, env: dict | None = None,
+            on_start: OnStart | None = None, session: SessionPlan | None = None) -> TaskResult:
         ok, err = _validate_working_dir(working_dir)
         if not ok:
             return "", err, 1
@@ -121,7 +192,11 @@ class CliAgent(AgentAdapter):
         self.args_template = args_template or []
         self.timeout = timeout
 
-    def run(self, command: str, working_dir: str = None, env: dict | None = None) -> TaskResult:
+    def _session_args(self, session: SessionPlan | None) -> list[str]:
+        return []
+
+    def run(self, command: str, working_dir: str = None, env: dict | None = None,
+            on_start: OnStart | None = None, session: SessionPlan | None = None) -> TaskResult:
         ok, err = _validate_working_dir(working_dir)
         if not ok:
             return "", err, 1
@@ -129,14 +204,42 @@ class CliAgent(AgentAdapter):
             return "", f"CLI not found: {self.binary}", 1
         try:
             # "--" ends option parsing, so list-valued flags never swallow the prompt.
-            cmd = [self.binary, *self.args_template, "--", command]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=self.timeout, cwd=working_dir, env=_build_env(env))
-            output = result.stdout or ""
-            return output, output, result.returncode
+            cmd = [self.binary, *self.args_template, *self._session_args(session), "--", command]
+            result = _run_process(cmd, timeout=self.timeout, cwd=working_dir, env=_build_env(env), on_start=on_start)
+            return result.stdout or "", _combine(result), result.returncode
         except subprocess.TimeoutExpired:
             return "", _timeout_message(self.name, self.timeout), 124
         except Exception as exc:
             return "", str(exc), 1
+
+
+class ClaudeAgent(CliAgent):
+    """Claude Code, with its own conversations kept so a session can truly be resumed."""
+
+    supports_resume = True
+    MISSING_SESSION_TEXT = "No conversation found"
+
+    def _session_args(self, session: SessionPlan | None) -> list[str]:
+        if session is None:
+            return []
+        if session.resume_id:
+            return ["--resume", session.resume_id]
+        return ["--session-id", session.new_id] if session.new_id else []
+
+    def new_session_plan(self, title: str) -> SessionPlan:
+        return SessionPlan(new_id=str(uuid.uuid4()), title=title)
+
+    def can_resume(self, native_id: str, working_dir: str | None) -> bool:
+        return bool(native_id)   # verified by trying: a missing conversation fails fast and cleanly
+
+    def resume_failed(self, response: str, returncode: int) -> bool:
+        # Only the CLI's own immediate refusal counts — never a run that did real
+        # work and merely printed these words, which must not be repeated.
+        text = (response or "").strip()
+        return returncode != 0 and text.startswith(self.MISSING_SESSION_TEXT) and len(text) < 300
+
+    def session_id_after_run(self, plan: SessionPlan, working_dir: str | None) -> str | None:
+        return plan.resume_id or plan.new_id
 
 
 class OpencodeAgent(AgentAdapter):
@@ -147,12 +250,44 @@ class OpencodeAgent(AgentAdapter):
     """
 
     name = "opencode"
+    supports_resume = True
+    LIST_TIMEOUT = 20
+    LIST_DEPTH = 50
+
+    def new_session_plan(self, title: str) -> SessionPlan:
+        return SessionPlan(title=title)   # OpenCode picks the id; the title lets us find it afterwards
+
+    def _sessions(self) -> list[dict]:
+        try:
+            result = subprocess.run(
+                ["opencode", "session", "list", "--format", "json", "-n", str(self.LIST_DEPTH)],
+                capture_output=True, text=True, timeout=self.LIST_TIMEOUT,
+            )
+            rows = json.loads(result.stdout)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return []
+        return rows if isinstance(rows, list) else []
+
+    def can_resume(self, native_id: str, working_dir: str | None) -> bool:
+        # Must be checked up front: `opencode run -s <missing id>` hangs instead of failing.
+        return any(row.get("id") == native_id for row in self._sessions())
+
+    def session_id_after_run(self, plan: SessionPlan, working_dir: str | None) -> str | None:
+        if plan.resume_id:
+            return plan.resume_id
+        if not plan.title:
+            return None
+        wanted_dir = os.path.realpath(working_dir or os.getcwd())
+        matches = [row for row in self._sessions()
+                   if row.get("title") == plan.title and os.path.realpath(row.get("directory") or "") == wanted_dir]
+        return matches[0].get("id") if len(matches) == 1 else None   # ambiguous → do not guess
 
     def __init__(self, timeout: int = 600, args: list[str] | None = None):
         self.timeout = timeout
         self.args = list(args or [])
 
-    def run(self, command: str, working_dir: str = None, env: dict | None = None) -> TaskResult:
+    def run(self, command: str, working_dir: str = None, env: dict | None = None,
+            on_start: OnStart | None = None, session: SessionPlan | None = None) -> TaskResult:
         ok, err = _validate_working_dir(working_dir)
         if not ok:
             return "", err, 1
@@ -164,10 +299,14 @@ class OpencodeAgent(AgentAdapter):
             return "", "No prompt provided", 1
 
         try:
-            cmd = ["opencode", "run", *self.args, "--", prompt]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=self.timeout, cwd=working_dir, env=_build_env(env))
-            output = result.stdout or ""
-            return output, output, result.returncode
+            session_args = []
+            if session and session.resume_id:
+                session_args = ["--session", session.resume_id]
+            elif session and session.title:
+                session_args = ["--title", session.title]
+            cmd = ["opencode", "run", *self.args, *session_args, "--", prompt]
+            result = _run_process(cmd, timeout=self.timeout, cwd=working_dir, env=_build_env(env), on_start=on_start)
+            return result.stdout or "", _combine(result), result.returncode
         except subprocess.TimeoutExpired:
             return "", _timeout_message(self.name, self.timeout), 124
         except Exception as exc:
@@ -192,11 +331,12 @@ def list_adapters() -> list[str]:
     return sorted(ADAPTERS.keys())
 
 
-def run_task_command(agent: str, command: str, working_dir: str = None, env: dict | None = None) -> TaskResult:
+def run_task_command(agent: str, command: str, working_dir: str = None, env: dict | None = None,
+                     on_start: OnStart | None = None, session: SessionPlan | None = None) -> TaskResult:
     adapter = get_adapter(agent)
     if adapter is None:
         return "", f"Unknown agent: {agent}", 1
-    return adapter.run(command, working_dir=working_dir, env=env)
+    return adapter.run(command, working_dir=working_dir, env=env, on_start=on_start, session=session)
 
 
 # ---------------------------------------------------------------------------
@@ -263,7 +403,7 @@ register(OpencodeAgent(
 
 # Optional CLI adapters — enabled only if the binary exists
 if shutil.which("claude"):
-    register(CliAgent(
+    register(ClaudeAgent(
         "claude", "claude",
         _args_from_env("CLAUDE_ARGS", DEFAULT_CLAUDE_ARGS),
         timeout=_timeout_from_env("CLAUDE_TIMEOUT"),

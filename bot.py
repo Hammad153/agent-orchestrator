@@ -1,33 +1,235 @@
+"""Telegram transport for the Orchestrator.
+
+This file only moves messages: it checks who is talking, drops duplicate
+deliveries, hands text and button presses to conversation.py, and sends back
+whatever it returns. All decisions live in conversation.py / service.py.
+"""
+
+import asyncio
+import contextlib
 import logging
 import os
+import re
+import subprocess
+import tempfile
+from collections import defaultdict
+from shutil import which
 
-from telegram import Update
-from telegram.ext import Application, CommandHandler, ContextTypes
-
-from db import (
-    init_db,
-    add_task,
-    get_config,
-    set_config,
-    get_recent_tasks,
-    complete_task,
-    get_session_status,
-    is_session_busy,
-    transaction,
-    register_session,
-    get_all_sessions,
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ChatAction, ParseMode
+from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
 )
+
+import bot_views as views
+import chat_store
 from agents import list_adapters
+from conversation import Conversation, Reply
+import service
+from db import complete_task, get_all_sessions, get_config, get_task_by_id, init_db, is_session_busy
+from intents import ClaudeCliResolver, Intent, RuleResolver
+from task_watcher import Outgoing, TaskWatcher
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+OWNER_KEY = "telegram_chat_id"
+WATCH_INTERVAL_SECONDS = 2
+TYPING_INTERVAL_SECONDS = 4
+MAX_RATE_LIMIT_WAIT_SECONDS = 30
+TELEGRAM_TEXT_LIMIT = 4096
 
-logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO
-)
+logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 AGENTS = list_adapters()
 DEFAULT_AGENT = "shell"
+
+_chat_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+
+
+def build_conversation() -> Conversation:
+    """Natural language via the local claude CLI when present; rules otherwise."""
+    use_llm = os.getenv("INTENT_RESOLVER", "claude").lower() != "rules" and ClaudeCliResolver.available()
+    resolver = ClaudeCliResolver(AGENTS) if use_llm else None
+    logger.info("Intent resolver: %s", "claude CLI" if use_llm else "rules only")
+    return Conversation(resolver, RuleResolver(AGENTS), AGENTS)
+
+
+conversation = build_conversation()
+
+
+# ------------------------------------------------------------------ access
+
+
+def _allowed_chats() -> set[str]:
+    allowed = {c.strip() for c in os.getenv("TELEGRAM_ALLOWED_CHAT_IDS", "").split(",") if c.strip()}
+    owner = get_config(OWNER_KEY)
+    if owner:
+        allowed.add(str(owner))
+    return allowed
+
+
+def _is_allowed(chat_id: str, chat_type: str | None = "private") -> bool:
+    """Only an allowed one-to-one chat: in a group, every member would get control."""
+    return chat_type == "private" and chat_id in _allowed_chats()
+
+
+def guarded(handler):
+    """Owner-only, exactly-once, one-at-a-time-per-chat wrapper for every handler."""
+
+    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        chat = update.effective_chat
+        if chat is None:
+            return
+        chat_id = str(chat.id)
+        if not _is_allowed(chat_id, getattr(chat, "type", None)):
+            logger.warning("Ignored update from unauthorised chat %s", chat_id)
+            if update.callback_query:
+                await update.callback_query.answer("This bot is private.", show_alert=True)
+            elif update.message:
+                await update.message.reply_text("This bot is private.")
+            return
+        if not chat_store.claim_update(f"u:{update.update_id}"):
+            logger.info("Skipped duplicate update %s", update.update_id)
+            return
+        async with _chat_locks[chat_id]:
+            try:
+                await handler(update, context)
+            except TelegramError:
+                logger.exception("Telegram error while handling update %s", update.update_id)
+            except Exception:
+                logger.exception("Unhandled error in update %s", update.update_id)
+                with contextlib.suppress(TelegramError):
+                    await context.bot.send_message(chat_id, "Something went wrong on my side handling that. Nothing was changed — please try again.")
+
+    return wrapper
+
+
+# ----------------------------------------------------------------- sending
+
+
+def _markup(buttons) -> InlineKeyboardMarkup | None:
+    if not buttons:
+        return None
+    def build(button):
+        if button.url:
+            return InlineKeyboardButton(button.label, url=button.url)
+        return InlineKeyboardButton(button.label, callback_data=button.data)
+
+    return InlineKeyboardMarkup([[build(b) for b in row] for row in buttons])
+
+
+def _without_links(buttons):
+    """The same keyboard minus link buttons — used if Telegram rejects a dashboard URL."""
+    rows = [[b for b in row if not b.url] for row in buttons or []]
+    return [row for row in rows if row]
+
+
+async def _patiently(call):
+    """Run a Telegram call, waiting out one rate-limit pause if Telegram asks for it."""
+    try:
+        return await call()
+    except RetryAfter as limited:
+        delay = getattr(limited, "retry_after", 1)
+        delay = delay.total_seconds() if hasattr(delay, "total_seconds") else float(delay)
+        if delay > MAX_RATE_LIMIT_WAIT_SECONDS:
+            raise
+        logger.warning("Telegram rate limit: waiting %.0fs", delay)
+        await asyncio.sleep(delay + 0.5)
+        return await call()
+
+
+def _plain(text: str) -> str:
+    return re.sub(r"<[^>]+>", "", text).replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+
+
+async def _send(bot, chat_id: str, reply: Reply) -> None:
+    try:
+        message = await _patiently(lambda: bot.send_message(
+            chat_id, reply.text, parse_mode=ParseMode.HTML,
+            reply_markup=_markup(reply.buttons), disable_web_page_preview=True))
+    except BadRequest as error:
+        # Bad markup or a rejected link must never cost the user the message itself.
+        logger.warning("Telegram rejected a message (%s); resending as plain text", error)
+        message = await _patiently(lambda: bot.send_message(
+            chat_id, _plain(reply.text)[:TELEGRAM_TEXT_LIMIT], reply_markup=_markup(_without_links(reply.buttons))))
+    if reply.track_task is not None:
+        chat_store.link_message(reply.track_task, chat_id, message.message_id)
+
+
+async def _send_all(bot, chat_id: str, replies: list[Reply]) -> None:
+    for reply in replies:
+        await _send(bot, chat_id, reply)
+
+
+async def _deliver(bot, item: Outgoing) -> None:
+    """Send or edit. Raises only for failures worth retrying (network trouble)."""
+    if item.edit_message_id is None:
+        try:
+            await _send(bot, item.chat_id, Reply(item.text, item.buttons))
+        except (BadRequest, Forbidden) as error:   # permanent: retrying would loop forever
+            logger.warning("Dropped a task update Telegram refused: %s", error)
+        return
+    try:
+        await _patiently(lambda: bot.edit_message_text(
+            item.text, chat_id=item.chat_id, message_id=item.edit_message_id,
+            parse_mode=ParseMode.HTML, reply_markup=_markup(item.buttons), disable_web_page_preview=True))
+    except BadRequest as error:
+        if "not modified" not in str(error).lower():
+            logger.info("Could not edit message %s: %s", item.edit_message_id, error)
+
+
+async def _thinking(bot, chat_id: str, work):
+    """Run blocking work off the event loop, showing 'typing…' for as long as it takes."""
+
+    async def typing():
+        while True:
+            with contextlib.suppress(TelegramError):
+                await bot.send_chat_action(chat_id, ChatAction.TYPING)
+            await asyncio.sleep(TYPING_INTERVAL_SECONDS)
+
+    indicator = asyncio.create_task(typing())
+    try:
+        return await asyncio.to_thread(work)
+    finally:
+        indicator.cancel()
+
+
+async def _run(update: Update, context: ContextTypes.DEFAULT_TYPE, work) -> None:
+    chat_id = str(update.effective_chat.id)
+    replies = await _thinking(context.bot, chat_id, work)
+    await _send_all(context.bot, chat_id, replies)
+
+
+# ------------------------------------------------------- natural language
+
+
+@guarded
+async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = str(update.effective_chat.id)
+    text = update.message.text or ""
+    await _run(update, context, lambda: conversation.handle_text(chat_id, text))
+
+
+@guarded
+async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    chat_id = str(update.effective_chat.id)
+    with contextlib.suppress(TelegramError):
+        await query.answer()
+    data = query.data or ""
+    if not data.startswith("r:"):
+        return
+    await _run(update, context, lambda: conversation.handle_callback(chat_id, data[2:]))
+
+
+# ---------------------------------------------------------------- commands
 
 
 def _parse_task(text: str):
@@ -48,325 +250,240 @@ def _parse_task(text: str):
     working_dir = None
     command = rest
 
-    # Optional --session flag
-    if rest.startswith("--session "):
-        flag_rest = rest[len("--session "):]
-        subparts = flag_rest.split(None, 1)
-        session_id = subparts[0]
-        command = subparts[1] if len(subparts) > 1 else ""
-        rest = command
-
-    # Optional --dir flag
-    if rest.startswith("--dir "):
-        flag_rest = rest[len("--dir "):]
-        subparts = flag_rest.split(None, 1)
-        working_dir = subparts[0]
+    while True:   # flags may come in either order
+        flag = next((f for f in ("--session ", "--dir ") if command.startswith(f)), None)
+        if flag is None:
+            break
+        subparts = command[len(flag):].split(None, 1)
+        if flag == "--session ":
+            session_id = subparts[0] if subparts else None
+        else:
+            working_dir = subparts[0] if subparts else None
         command = subparts[1] if len(subparts) > 1 else ""
 
     return agent, command, session_id, working_dir
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat_id = str(update.effective_chat.id)
-    set_config("telegram_chat_id", chat_id)
-    agents_list = ", ".join(AGENTS)
+    """First /start claims the bot for that chat; after that only allowed chats get in."""
+    chat = update.effective_chat
+    chat_id = str(chat.id)
+    chat_type = getattr(chat, "type", None)
+    if chat_type == "private" and not _allowed_chats() and chat_store.claim_owner(OWNER_KEY, chat_id):
+        logger.warning("Chat %s claimed this bot as its owner", chat_id)
+    if not _is_allowed(chat_id, chat_type):
+        await update.message.reply_text("This bot is private.")
+        return
     await update.message.reply_text(
-        "🤖 <b>Agent Orchestrator connected!</b>\n\n"
-        "Send me tasks like:\n"
-        "<code>/task shell ls -la</code>\n"
-        "<code>/task claude write a python script</code>\n"
-        "<code>/task codex explain this code</code>\n"
-        "<code>/task opencode --session my-session check if refactor is done</code>\n"
-        "<code>/task claude --session zerp --dir /home/devahmad/Desktop/zerp check uncommitted files</code>\n"
-        "<code>/task python:my_module.my_func</code>\n\n"
-        f"Available agents: {agents_list}\n\n"
-        "Commands:\n"
-        "/task &lt;agent&gt; [--session &lt;session_id&gt;] [--dir &lt;working_dir&gt;] &lt;command&gt; — Queue a new task\n"
-        "/agents — List available agents\n"
-        "/sessions — List all sessions\n"
-        "/sessions &lt;agent&gt; — Filter sessions by agent (e.g. opencode, claude, codex)\n"
-        "/sessions &lt;agent&gt; &lt;keyword&gt; — Filter sessions by agent + keyword\n"
-        "/sessions &lt;session_id&gt; — Detail view for a specific session\n"
-        "/processes — Show running agent processes on this machine\n"
-        "/register &lt;session_id&gt; [agent] — Register an existing session\n"
-        "/check [agent] — Probe agent capabilities (file writes, package managers, git, network)\n"
-        "/status — Show recent tasks\n"
-        "/done &lt;id&gt; — Mark a task complete",
-        parse_mode="HTML",
+        "🤖 <b>Orchestrator is connected.</b>\n\n" + views.HELP_TEXT, parse_mode=ParseMode.HTML
     )
 
 
-async def agents_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "Available agents:\n" + "\n".join(f"• {a}" for a in AGENTS)
-    )
+@guarded
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(views.HELP_TEXT, parse_mode=ParseMode.HTML)
 
 
-async def sessions_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    args = context.args
-
-    if not args:
-        # List all sessions
-        sessions = get_all_sessions()
-        if not sessions:
-            await update.message.reply_text("No sessions found yet.")
-            return
-        lines = ["📋 <b>All sessions:</b>"]
-        for s in sessions:
-            busy = is_session_busy(s["session_id"])
-            emoji = "🔄" if busy else "✅"
-            lines.append(
-                f"{emoji} <b>{s['session_id']}</b> [{s['agent']}] [{s['status']}] ({s['task_count']} tasks)"
-            )
-        lines.append("\nUsage:")
-        lines.append("• <code>/sessions</code> — list all")
-        lines.append("• <code>/sessions &lt;agent&gt;</code> — filter by agent (e.g. opencode, claude, codex)")
-        lines.append("• <code>/sessions &lt;agent&gt; &lt;keyword&gt;</code> — filter by agent + keyword in session id")
-        lines.append("• <code>/sessions &lt;session_id&gt;</code> — detail view for a specific session")
-        await update.message.reply_text("\n".join(lines), parse_mode="HTML")
-        return
-
-    # Determine if first arg is an agent filter
-    first = args[0]
-    agent_filter = first if first in AGENTS else None
-    keyword = args[1] if len(args) > 1 else None
-
-    if agent_filter and not keyword:
-        # /sessions opencode  -> list all opencode sessions
-        sessions = [s for s in get_all_sessions() if s["agent"] == agent_filter]
-        if not sessions:
-            await update.message.reply_text(f"No {agent_filter} sessions found.")
-            return
-        lines = [f"📋 <b>{agent_filter} sessions:</b>"]
-        for s in sessions:
-            busy = is_session_busy(s["session_id"])
-            emoji = "🔄" if busy else "✅"
-            lines.append(
-                f"{emoji} <b>{s['session_id']}</b> [{s['status']}] ({s['task_count']} tasks)"
-            )
-        lines.append("\nUse <code>/sessions &lt;session_id&gt;</code> for details.")
-        await update.message.reply_text("\n".join(lines), parse_mode="HTML")
-        return
-
-    if agent_filter and keyword:
-        # /sessions opencode preserve -> opencode sessions matching keyword
-        sessions = [
-            s for s in get_all_sessions()
-            if s["agent"] == agent_filter and keyword.lower() in s["session_id"].lower()
-        ]
-        if not sessions:
-            await update.message.reply_text(f"No {agent_filter} sessions matching '{keyword}' found.")
-            return
-        lines = [f"📋 <b>{agent_filter} sessions matching '{keyword}':</b>"]
-        for s in sessions:
-            busy = is_session_busy(s["session_id"])
-            emoji = "🔄" if busy else "✅"
-            lines.append(
-                f"{emoji} <b>{s['session_id']}</b> [{s['status']}] ({s['task_count']} tasks)"
-            )
-        await update.message.reply_text("\n".join(lines), parse_mode="HTML")
-        return
-
-    # Single arg that's not an agent -> detail view for exact session_id
-    session_id = first
-    tasks = get_session_status(session_id)
-    if not tasks:
-        await update.message.reply_text(f"No tasks found for session <b>{session_id}</b>.", parse_mode="HTML")
-        return
-    busy = is_session_busy(session_id)
-    status_emoji = {"pending": "⏳", "running": "🔄", "completed": "✅", "failed": "❌", "registered": "📌"}
-    lines = [f"📋 <b>Session:</b> {session_id}", f"🔄 <b>Busy:</b> {'Yes' if busy else 'No'}\n"]
-    for t in tasks:
-        emoji = status_emoji.get(t["status"], "❓")
-        lines.append(f"{emoji} #{t['id']} [{t['agent']}] [{t['status']}] {t['command'][:60]}")
-        if t.get("response"):
-            lines.append(f"   → {t['response'][:120]}")
-    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
-
-
-async def processes_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """List running agent processes on the system (opencode, claude, codex) with working dirs."""
-    import subprocess
-    import os
-
-    agents_to_check = ["opencode", "claude", "codex"]
-    found = []
-
-    for agent_name in agents_to_check:
-        try:
-            result = subprocess.run(
-                ["pgrep", "-a", agent_name],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            if result.stdout.strip():
-                for line in result.stdout.strip().split("\n"):
-                    # Extract PID (first field)
-                    parts = line.split(None, 1)
-                    if parts:
-                        pid = parts[0]
-                        # Try to get working directory
-                        try:
-                            cwd = os.readlink(f"/proc/{pid}/cwd")
-                        except Exception:
-                            cwd = "?"
-                        found.append(f"• {agent_name} (PID {pid}): {cwd}")
-        except Exception:
-            pass
-
-    if not found:
-        await update.message.reply_text("No agent processes found running on the system.")
-        return
-
-    lines = ["🖥️ <b>Running agent processes:</b>\n"] + found
-    lines.append("\n💡 Use <code>/register &lt;session_id&gt; &lt;agent&gt;</code> to register one.")
-    lines.append("Example: <code>/register preserve opencode</code>")
-    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
-
-
-async def register_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+@guarded
+async def task_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
-        await update.message.reply_text("Usage: /register <session_id> [agent]")
+        await update.message.reply_text("Usage: /task <agent> [--session <session_id>] [--dir <working_dir>] <command>\n\nOr just tell me in plain words what you need.")
         return
-    session_id = context.args[0]
-    agent = context.args[1] if len(context.args) > 1 else "opencode"
-    register_session(session_id, agent=agent, note="Manually registered")
-    await update.message.reply_text(
-        f"📌 Registered session <b>{session_id}</b> as agent <b>{agent}</b>.", parse_mode="HTML"
-    )
+    agent, command, session_id, working_dir = _parse_task(" ".join(context.args))
+    if not command:
+        await update.message.reply_text("Please provide a command.")
+        return
+    chat_id = str(update.effective_chat.id)
+    await _run(update, context, lambda: conversation.queue_explicit(chat_id, agent, command, session_id, working_dir))
 
 
+def _intent_command(build):
+    """A slash command that maps straight onto a structured intent."""
+
+    @guarded
+    async def handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        chat_id = str(update.effective_chat.id)
+        intent = build(context.args or [])
+        await _run(update, context, lambda: conversation.run_intent(chat_id, intent))
+
+    return handler
+
+
+def _task_id_arg(args: list[str]) -> int | None:
+    try:
+        return int(args[0].lstrip("#")) if args else None
+    except ValueError:
+        return None
+
+
+status_cmd = _intent_command(lambda args: Intent("status"))
+processes_cmd = _intent_command(lambda args: Intent("list_processes"))
+agents_cmd = _intent_command(lambda args: Intent("list_agents"))
+projects_cmd = _intent_command(lambda args: Intent("list_projects"))
+stop_cmd = _intent_command(lambda args: Intent("stop", task_id=_task_id_arg(args)))
+register_cmd = _intent_command(lambda args: Intent(
+    "register_session",
+    name=args[0] if args else None,
+    agent=args[1].lower() if len(args) > 1 and args[1].lower() in AGENTS else None,
+))
+
+
+@guarded
+async def sessions_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    args = context.args or []
+    chat_id = str(update.effective_chat.id)
+    if not args:
+        await _run(update, context, lambda: conversation.run_intent(chat_id, Intent("list_sessions")))
+        return
+    if args[0] not in AGENTS:
+        await _run(update, context, lambda: conversation.run_intent(chat_id, Intent("session_details", session=args[0])))
+        return
+    # /sessions <agent> [keyword] — the original filter form
+    agent_filter, keyword = args[0], (args[1].lower() if len(args) > 1 else None)
+    sessions = [s for s in get_all_sessions()
+                if s["agent"] == agent_filter and (keyword is None or keyword in s["session_id"].lower())]
+    if not sessions:
+        await update.message.reply_text(f"No {agent_filter} sessions" + (f" matching '{keyword}'" if keyword else "") + " found.")
+        return
+    lines = [f"📋 <b>{views.esc(agent_filter)} sessions:</b>"]
+    for s in sessions:
+        emoji = "⚡" if is_session_busy(s["session_id"]) else "💤"
+        lines.append(f"{emoji} <b>{views.esc(s['session_id'])}</b> [{views.esc(s['status'])}] ({s['task_count']} tasks)")
+    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+@guarded
+async def done_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    task_id = _task_id_arg(context.args or [])
+    if task_id is None:
+        await update.message.reply_text("Usage: /done <id>")
+        return
+    task = get_task_by_id(task_id)
+    if not task:
+        await update.message.reply_text(f"Task #{task_id} doesn’t exist.")
+        return
+    if task["status"] == "running":
+        await update.message.reply_text(f"Task #{task_id} is still running. Stop it first with /stop {task_id}, or wait for it to finish.")
+        return
+    if service.task_state(task) == "completed":
+        await update.message.reply_text(f"Task #{task_id} is already completed.")
+        return
+    complete_task(task_id, output="Marked done by user")
+    await update.message.reply_text(f"✅ Task #{task_id} marked complete.")
+
+
+@guarded
 async def check_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Probe whether agents can perform common actions (file writes, package managers, git, network)."""
-    import subprocess
-    import tempfile
-    import os as _os
-
-    agent_name = (context.args[0] if context.args else "shell")
-
+    agent_name = context.args[0] if context.args else "shell"
     if agent_name not in AGENTS:
         await update.message.reply_text(f"Unknown agent: {agent_name}. Available: {', '.join(AGENTS)}")
         return
+    await update.message.reply_text("\n".join(await asyncio.to_thread(_capability_report, agent_name)), parse_mode=ParseMode.HTML)
 
-    lines = [f"🔧 <b>Agent capability check: {agent_name}</b>"]
 
-    # Test 1: File write
+def _capability_report(agent_name: str) -> list[str]:
+    lines = [f"🔧 <b>Agent capability check: {views.esc(agent_name)}</b>"]
     try:
         with tempfile.NamedTemporaryFile(mode="w", delete=False, suffix=".txt") as f:
             f.write("orchestrator capability check")
             tmp_path = f.name
-        _os.unlink(tmp_path)
+        os.unlink(tmp_path)
         lines.append("✅ File write: OK")
-    except Exception as exc:
-        lines.append(f"❌ File write: FAILED ({exc})")
+    except OSError as exc:
+        lines.append(f"❌ File write: FAILED ({views.esc(exc)})")
 
-    # Test 2: Package manager
     for pkg in ("pnpm", "npm", "yarn"):
-        try:
-            result = subprocess.run(["which", pkg], capture_output=True, text=True, timeout=5)
-            if result.returncode == 0:
-                lines.append(f"✅ {pkg}: found at {result.stdout.strip()}")
-            else:
-                lines.append(f"⚠️ {pkg}: not found")
-        except Exception:
-            lines.append(f"⚠️ {pkg}: not found")
+        path = which(pkg)
+        lines.append(f"✅ {pkg}: found at {views.esc(path)}" if path else f"⚠️ {pkg}: not found")
 
-    # Test 3: Git
     try:
         result = subprocess.run(["git", "--version"], capture_output=True, text=True, timeout=5)
-        if result.returncode == 0:
-            lines.append(f"✅ Git: {result.stdout.strip()}")
-        else:
-            lines.append("⚠️ Git: not found")
-    except Exception:
+        lines.append(f"✅ Git: {views.esc(result.stdout.strip())}" if result.returncode == 0 else "⚠️ Git: not found")
+    except (OSError, subprocess.SubprocessError):
         lines.append("⚠️ Git: not found")
 
-    # Test 4: Agent binary
-    from shutil import which
-    if agent_name == "opencode":
-        binary = which("opencode")
-    elif agent_name == "claude":
-        binary = which("claude")
-    elif agent_name == "codex":
-        binary = which("codex")
-    else:
-        binary = None
+    if agent_name in ("opencode", "claude", "codex"):
+        binary = which(agent_name)
+        lines.append(f"✅ {agent_name} binary: found at {views.esc(binary)}" if binary else f"❌ {agent_name} binary: not found on PATH")
 
-    if binary:
-        lines.append(f"✅ {agent_name} binary: found at {binary}")
-    else:
-        lines.append(f"❌ {agent_name} binary: not found on PATH")
-
-    # Test 5: Network (quick DNS check)
     try:
-        result = subprocess.run(["python3", "-c", "import socket; socket.gethostbyname('registry.npmjs.org')"], capture_output=True, text=True, timeout=5)
-        if result.returncode == 0:
-            lines.append("✅ Network: DNS resolution OK")
-        else:
-            lines.append("⚠️ Network: DNS resolution failed")
-    except Exception:
+        result = subprocess.run(["python3", "-c", "import socket; socket.gethostbyname('registry.npmjs.org')"],
+                                capture_output=True, text=True, timeout=5)
+        lines.append("✅ Network: DNS resolution OK" if result.returncode == 0 else "⚠️ Network: DNS resolution failed")
+    except (OSError, subprocess.SubprocessError):
         lines.append("⚠️ Network: unable to test")
-
-    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
-
-
-async def task_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.args:
-        await update.message.reply_text("Usage: /task <agent> [--session <session_id>] [--dir <working_dir>] <command>")
-        return
-    text = " ".join(context.args)
-    agent, command, session_id, working_dir = _parse_task(text)
-    if not command:
-        await update.message.reply_text("Please provide a command.")
-        return
-    task_id = add_task(command, agent=agent, session_id=session_id, working_dir=working_dir)
-    session_info = f" (session: {session_id})" if session_id else ""
-    dir_info = f" (dir: {working_dir})" if working_dir else ""
-    await update.message.reply_text(f"➕ Task #{task_id} queued on [{agent}]{session_info}{dir_info}: {command}")
+    return lines
 
 
-async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    tasks = get_recent_tasks(5)
-    if not tasks:
-        await update.message.reply_text("No tasks yet.")
-        return
-    lines = ["📋 <b>Recent tasks:</b>"]
-    for t in tasks:
-        session_info = f" [{t['session_id']}]" if t.get("session_id") else ""
-        lines.append(f"#{t['id']} [{t['agent']}] [{t['status']}]{session_info} {t['command'][:50]}")
-    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+# ----------------------------------------------------------------- watcher
 
 
-async def done_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.args:
-        await update.message.reply_text("Usage: /done &lt;id&gt;")
-        return
-    try:
-        task_id = int(context.args[0])
-    except ValueError:
-        await update.message.reply_text("Invalid task id.")
-        return
-    complete_task(task_id, output="Marked done by user")
-    await update.message.reply_text(f"✅ Task #{task_id} marked complete.")
+async def _watch_tasks(application: Application) -> None:
+    """Push real task state changes to Telegram for as long as the bot runs."""
+    watcher = TaskWatcher(conversation, lambda: get_config(OWNER_KEY))
+    while True:
+        try:
+            failed_chats = set()
+            for item in await asyncio.to_thread(watcher.poll):
+                if item.chat_id in failed_chats:
+                    continue   # keep order: don't send a later update before an earlier one
+                try:
+                    await _deliver(application.bot, item)
+                except TelegramError:
+                    logger.exception("Could not deliver a task update; will retry")
+                    failed_chats.add(item.chat_id)
+                    continue
+                if item.delivered:
+                    await asyncio.to_thread(item.delivered)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Task watcher iteration failed")
+        await asyncio.sleep(WATCH_INTERVAL_SECONDS)
+
+
+async def _post_init(application: Application) -> None:
+    application.bot_data["watcher"] = asyncio.create_task(_watch_tasks(application))
+
+
+async def _post_shutdown(application: Application) -> None:
+    watcher = application.bot_data.get("watcher")
+    if watcher:
+        watcher.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await watcher
+
+
+def build_application() -> Application:
+    application = (
+        Application.builder()
+        .token(TELEGRAM_TOKEN)
+        .concurrent_updates(True)       # a slow interpretation never blocks a button press
+        .post_init(_post_init)
+        .post_shutdown(_post_shutdown)
+        .build()
+    )
+    commands = {
+        "start": start, "help": help_cmd, "task": task_cmd, "sessions": sessions_cmd, "status": status_cmd,
+        "processes": processes_cmd, "register": register_cmd, "check": check_cmd, "done": done_cmd,
+        "agents": agents_cmd, "projects": projects_cmd, "stop": stop_cmd,
+    }
+    for name, handler in commands.items():
+        application.add_handler(CommandHandler(name, handler))
+    application.add_handler(CallbackQueryHandler(on_button))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.UpdateType.MESSAGE, on_text))
+    return application
 
 
 def main():
     if not TELEGRAM_TOKEN:
         raise RuntimeError("TELEGRAM_BOT_TOKEN environment variable is required")
     init_db()
-    app = Application.builder().token(TELEGRAM_TOKEN).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("agents", agents_cmd))
-    app.add_handler(CommandHandler("sessions", sessions_cmd))
-    app.add_handler(CommandHandler("processes", processes_cmd))
-    app.add_handler(CommandHandler("register", register_cmd))
-    app.add_handler(CommandHandler("check", check_cmd))
-    app.add_handler(CommandHandler("task", task_cmd))
-    app.add_handler(CommandHandler("status", status))
-    app.add_handler(CommandHandler("done", done_cmd))
-    print("[Bot] Started. Listening for commands...")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    chat_store.init()
+    application = build_application()
+    print("[Bot] Started. Listening for messages...")
+    application.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":
