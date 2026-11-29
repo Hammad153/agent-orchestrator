@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<title>{% block title %}Orchestrator{% endblock %}</title>
+<script>
+  (function () {
+    var saved = null;
+    try { saved = localStorage.getItem('orch-theme'); } catch (e) {}
+    var theme = saved || (window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+    document.documentElement.dataset.theme = theme;
+  })();
+</script>
+<link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}" type="image/svg+xml">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/tokens.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/views.css') }}">
+</head>
+<body data-page="{{ page }}">
+{% include "_icons.html" %}
+<a class="skip-link" href="#main">Skip to content</a>
+
+<div class="shell">
+  <aside class="sidebar" aria-label="Primary">
+    <a class="brand" href="/">
+      <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-brand"/></svg>
+      <span class="brand-name">Orchestrator</span>
+    </a>
+
+    <button class="btn btn-primary sidebar-new" type="button" data-new-task>
+      <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>
+      <span>New task</span>
+      <kbd>C</kbd>
+    </button>
+
+    <nav class="nav" aria-label="Sections">
+      {% set nav = [
+        ('overview', '/', 'Overview', 'i-overview', ['overview']),
+        ('tasks', '/tasks', 'Tasks', 'i-tasks', ['tasks', 'task']),
+        ('sessions', '/sessions', 'Sessions', 'i-sessions', ['sessions', 'session']),
+        ('agents', '/agents', 'Agents', 'i-agents', ['agents']),
+      ] %}
+      {% for key, href, label, icon, pages in nav %}
+      <a class="nav-item" href="{{ href }}" data-nav="{{ key }}" {% if page in pages %}aria-current="page"{% endif %}>
+        <svg class="icon" aria-hidden="true"><use href="#{{ icon }}"/></svg>
+        <span class="nav-label">{{ label }}</span>
+        {% if key == 'tasks' %}<span class="nav-count" id="nav-active" hidden></span>{% endif %}
+      </a>
+      {% endfor %}
+    </nav>
+
+    <div class="sidebar-foot">
+      <div class="worker" id="worker" data-state="unknown" role="status">
+        <span class="signal" aria-hidden="true"></span>
+        <span class="worker-text">
+          <span class="worker-title" id="worker-title">Worker</span>
+          <span class="worker-sub" id="worker-sub">Checking…</span>
+        </span>
+      </div>
+      <button class="icon-btn" type="button" id="theme-toggle" aria-label="Switch colour theme" title="Switch colour theme">
+        <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"/></svg>
+        <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"/></svg>
+      </button>
+    </div>
+  </aside>
+
+  <div class="main-col">
+    <header class="topbar">
+      <a class="brand brand-compact" href="/" aria-label="Orchestrator overview">
+        <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-brand"/></svg>
+      </a>
+      <div class="crumbs">{% block crumbs %}{% endblock %}</div>
+      <div class="topbar-right">
+        <span class="live" id="live" data-state="syncing" role="status" title="Connecting…">
+          <span class="signal" aria-hidden="true"></span><span class="live-label" id="live-label">Syncing</span>
+        </span>
+        <button class="icon-btn topbar-theme" type="button" data-theme-toggle aria-label="Switch colour theme">
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"/></svg>
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"/></svg>
+        </button>
+        <button class="btn btn-primary topbar-new" type="button" data-new-task>
+          <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg><span>New task</span>
+        </button>
+      </div>
+    </header>
+
+    <main class="main" id="main" tabindex="-1">
+      {% block content %}{% endblock %}
+    </main>
+  </div>
+</div>
+
+<nav class="tabbar" aria-label="Sections">
+  <a class="tab" href="/" {% if page == 'overview' %}aria-current="page"{% endif %}>
+    <svg class="icon" aria-hidden="true"><use href="#i-overview"/></svg><span>Overview</span>
+  </a>
+  <a class="tab" href="/tasks" {% if page in ['tasks', 'task'] %}aria-current="page"{% endif %}>
+    <svg class="icon" aria-hidden="true"><use href="#i-tasks"/></svg><span>Tasks</span>
+  </a>
+  <button class="tab tab-new" type="button" data-new-task aria-label="New task">
+    <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>
+  </button>
+  <a class="tab" href="/sessions" {% if page in ['sessions', 'session'] %}aria-current="page"{% endif %}>
+    <svg class="icon" aria-hidden="true"><use href="#i-sessions"/></svg><span>Sessions</span>
+  </a>
+  <a class="tab" href="/agents" {% if page == 'agents' %}aria-current="page"{% endif %}>
+    <svg class="icon" aria-hidden="true"><use href="#i-agents"/></svg><span>Agents</span>
+  </a>
+</nav>
+
+{% include "_composer.html" %}
+
+<dialog class="dialog confirm" id="confirm" aria-labelledby="confirm-title">
+  <form method="dialog">
+    <h2 id="confirm-title"></h2>
+    <p id="confirm-body"></p>
+    <footer class="dialog-foot">
+      <button class="btn" value="cancel" id="confirm-cancel">Keep it</button>
+      <button class="btn btn-primary" value="ok" id="confirm-ok">Confirm</button>
+    </footer>
+  </form>
+</dialog>
+
+<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+
+<script id="boot" type="application/json">{{ boot|tojson }}</script>
+<script type="module" src="{{ url_for('static', filename='js/pages/' ~ page ~ '.js') }}"></script>
+</body>
+</html>

@@ -1,0 +1,28 @@
+# Environment variables (secrets)
+.env
+.env.local
+.env.production
+.env.development
+
+# Virtual environments
+.venv/
+venv/
+.env/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Databases
+*.db
+*.sqlite
+*.sqlite3
+orchestrator.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store

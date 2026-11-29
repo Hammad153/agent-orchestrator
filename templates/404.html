@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}Not found · Orchestrator{% endblock %}
+{% block crumbs %}<h1 class="crumb-title">Not found</h1>{% endblock %}
+{% block content %}
+<div class="view">
+  <div class="empty">
+    <svg class="icon empty-icon" aria-hidden="true"><use href="#i-inbox"/></svg>
+    <h2>Nothing lives at this address</h2>
+    <p>The task or session may have been removed, or the link is mistyped.</p>
+    <div class="empty-actions">
+      <a class="btn btn-primary" href="/tasks">Browse tasks</a>
+      <a class="btn" href="/">Go to overview</a>
+    </div>
+  </div>
+</div>
+{% endblock %}

@@ -1,0 +1,312 @@
+import sqlite3
+import json
+from contextlib import contextmanager
+
+DB_PATH = "orchestrator.db"
+
+
+def get_conn():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+@contextmanager
+def transaction():
+    conn = get_conn()
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_db():
+    with transaction() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                command TEXT NOT NULL,
+                agent TEXT DEFAULT 'shell',
+                session_id TEXT,
+                working_dir TEXT,
+                env_vars TEXT,
+                parent_task_id INTEGER,
+                status TEXT DEFAULT 'pending',
+                output TEXT,
+                response TEXT,
+                error TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                completed_at TIMESTAMP
+            )
+            """
+        )
+        # migrations for existing databases
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()]
+        if "agent" not in cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN agent TEXT DEFAULT 'shell'")
+        if "response" not in cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN response TEXT")
+        if "session_id" not in cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN session_id TEXT")
+        if "working_dir" not in cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN working_dir TEXT")
+        if "env_vars" not in cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN env_vars TEXT")
+        if "parent_task_id" not in cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN parent_task_id INTEGER")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS config (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            )
+            """
+        )
+
+
+import json
+
+
+def add_task(command: str, agent: str = "shell", session_id: str = None, working_dir: str = None, env_vars: dict | None = None, parent_task_id: int = None) -> int:
+    env_json = json.dumps(env_vars) if env_vars else None
+    with transaction() as conn:
+        cur = conn.execute(
+            "INSERT INTO tasks (command, agent, session_id, working_dir, env_vars, parent_task_id, status) VALUES (?, ?, ?, ?, ?, ?, 'pending')",
+            (command, agent, session_id, working_dir, env_json, parent_task_id),
+        )
+        return cur.lastrowid
+
+
+def get_task_by_id(task_id: int):
+    with transaction() as conn:
+        row = conn.execute(
+            "SELECT * FROM tasks WHERE id=?", (task_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def get_children_tasks(parent_id: int):
+    with transaction() as conn:
+        rows = conn.execute(
+            "SELECT * FROM tasks WHERE parent_task_id=? ORDER BY created_at DESC", (parent_id,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_pending_task():
+    with transaction() as conn:
+        row = conn.execute(
+            "SELECT * FROM tasks WHERE status='pending' ORDER BY created_at LIMIT 1"
+        ).fetchone()
+        if row:
+            conn.execute("UPDATE tasks SET status='running' WHERE id=?", (row["id"],))
+            return dict(row)
+        return None
+
+
+def complete_task(task_id: int, output: str = None, response: str = None, error: str = None):
+    status = "failed" if error else "completed"
+    with transaction() as conn:
+        conn.execute(
+            "UPDATE tasks SET status=?, output=?, response=?, error=?, completed_at=CURRENT_TIMESTAMP WHERE id=?",
+            (status, output, response, error, task_id),
+        )
+
+
+def set_config(key: str, value: str):
+    with transaction() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)", (key, value)
+        )
+
+
+def get_config(key: str):
+    with transaction() as conn:
+        row = conn.execute("SELECT value FROM config WHERE key=?", (key,)).fetchone()
+        return row["value"] if row else None
+
+
+def get_recent_tasks(limit: int = 10):
+    with transaction() as conn:
+        rows = conn.execute(
+            "SELECT * FROM tasks ORDER BY created_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_session_status(session_id: str):
+    """Return all tasks for a given session_id, newest first."""
+    with transaction() as conn:
+        rows = conn.execute(
+            "SELECT * FROM tasks WHERE session_id=? ORDER BY created_at DESC",
+            (session_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def is_session_busy(session_id: str) -> bool:
+    """Return True if any task for this session is currently running."""
+    with transaction() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM tasks WHERE session_id=? AND status='running' LIMIT 1",
+            (session_id,),
+        ).fetchone()
+        return row is not None
+
+
+def register_session(session_id: str, agent: str = "opencode", note: str = None):
+    """Manually register an existing session that was started outside this orchestrator."""
+    with transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO tasks (command, agent, session_id, status, output)
+            VALUES (?, ?, ?, 'registered', ?)
+            """,
+            (f"Registered session: {agent}", agent, session_id, note or ""),
+        )
+
+
+def get_all_sessions():
+    """Return all distinct sessions with their latest task status."""
+    with transaction() as conn:
+        rows = conn.execute(
+            """
+            SELECT session_id, agent, status, MAX(created_at) as latest,
+                   COUNT(*) as task_count
+            FROM tasks
+            WHERE session_id IS NOT NULL
+            GROUP BY session_id
+            ORDER BY latest DESC
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+CANCELLED_ERROR = "cancelled"
+
+# A cancelled task is stored as status='failed' with error='cancelled'.
+_STATE_SQL = (
+    "CASE WHEN status='failed' AND error='" + CANCELLED_ERROR + "' "
+    "THEN 'cancelled' ELSE status END"
+)
+
+
+def get_tasks(limit: int = 50, session_id: str | None = None, active_only: bool = False) -> list[dict]:
+    """Return the newest tasks, optionally one session's or only queued/running ones."""
+    clauses: list[str] = []
+    params: tuple = ()
+    if session_id is not None:
+        clauses.append("session_id=?")
+        params = (session_id,)
+    if active_only:
+        clauses.append("status IN ('pending', 'running')")
+    query = "SELECT * FROM tasks"
+    if clauses:
+        query += " WHERE " + " AND ".join(clauses)
+    query += " ORDER BY created_at DESC, id DESC LIMIT ?"
+    with transaction() as conn:
+        rows = conn.execute(query, (*params, limit)).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_task_counts() -> dict[str, int]:
+    """Return {state: count} across every task (cancelled split out of failed)."""
+    with transaction() as conn:
+        rows = conn.execute(
+            f"SELECT {_STATE_SQL} AS state, COUNT(*) AS n FROM tasks GROUP BY state"
+        ).fetchall()
+        return {r["state"]: r["n"] for r in rows}
+
+
+def get_session_summaries() -> list[dict]:
+    """Return one row per session: latest task fields plus activity counts."""
+    with transaction() as conn:
+        rows = conn.execute(
+            """
+            SELECT session_id, agent, status, error, working_dir,
+                   MAX(created_at) AS latest,
+                   COUNT(*) AS task_count,
+                   SUM(status='running') AS running,
+                   SUM(status='pending') AS pending
+            FROM tasks
+            WHERE session_id IS NOT NULL
+            GROUP BY session_id
+            ORDER BY latest DESC
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_agent_stats() -> dict[str, dict]:
+    """Return {agent: usage counts}, ignoring registered-session placeholders."""
+    with transaction() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT agent,
+                   COUNT(*) AS total,
+                   SUM(status='running') AS running,
+                   SUM(status='pending') AS pending,
+                   SUM({_STATE_SQL}='failed') AS failed,
+                   MAX(created_at) AS last_used
+            FROM tasks
+            WHERE status != 'registered'
+            GROUP BY agent
+            """
+        ).fetchall()
+        return {r["agent"]: dict(r) for r in rows}
+
+
+class SessionBusyError(Exception):
+    """Raised when a session cannot be deleted because a task in it is running."""
+
+
+def delete_session(session_id: str) -> int:
+    """Delete every task in a session and return how many were removed.
+
+    Refuses while a task is running (the agent process cannot be stopped from
+    here). Follow-ups in other sessions keep existing but lose their link to a
+    deleted parent, so no task is left pointing at a row that is gone.
+    """
+    with transaction() as conn:
+        conn.execute("BEGIN IMMEDIATE")  # no task may start running mid-delete
+        running = conn.execute(
+            "SELECT 1 FROM tasks WHERE session_id=? AND status='running' LIMIT 1", (session_id,)
+        ).fetchone()
+        if running:
+            raise SessionBusyError(session_id)
+        conn.execute(
+            """
+            UPDATE tasks SET parent_task_id=NULL
+            WHERE parent_task_id IN (SELECT id FROM tasks WHERE session_id=?)
+              AND (session_id IS NULL OR session_id != ?)
+            """,
+            (session_id, session_id),
+        )
+        return conn.execute("DELETE FROM tasks WHERE session_id=?", (session_id,)).rowcount
+
+
+class TaskRunningError(Exception):
+    """Raised when a task cannot be deleted because it is running."""
+
+
+def delete_task(task_id: int) -> bool:
+    """Delete one task. Returns False if it does not exist.
+
+    Refuses while the task is running. Its follow-ups are kept and re-attached
+    to the deleted task's own parent, so the rest of the chain stays connected.
+    """
+    with transaction() as conn:
+        conn.execute("BEGIN IMMEDIATE")  # the worker must not start it mid-delete
+        row = conn.execute("SELECT status, parent_task_id FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if row is None:
+            return False
+        if row["status"] == "running":
+            raise TaskRunningError(task_id)
+        conn.execute("UPDATE tasks SET parent_task_id=? WHERE parent_task_id=?", (row["parent_task_id"], task_id))
+        conn.execute("DELETE FROM tasks WHERE id=?", (task_id,))
+        return True

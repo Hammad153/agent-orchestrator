@@ -1,0 +1,66 @@
+<dialog class="dialog composer" id="composer" aria-labelledby="composer-title">
+  <form id="composer-form" novalidate>
+    <header class="dialog-head">
+      <h2 id="composer-title">New task</h2>
+      <a class="chip chip-link" id="composer-parent" hidden></a>
+      <button class="icon-btn" type="button" data-close aria-label="Close">
+        <svg class="icon" aria-hidden="true"><use href="#i-x"/></svg>
+      </button>
+    </header>
+
+    <div class="composer-body">
+      <div class="field">
+        <label class="sr-only" for="c-command">Command or prompt</label>
+        <textarea class="input composer-command mono" id="c-command" rows="4" spellcheck="false"
+                  autocomplete="off" aria-describedby="c-command-error"></textarea>
+        <p class="field-error" id="c-command-error" hidden>Enter a command or prompt to queue.</p>
+      </div>
+
+      <fieldset class="field">
+        <legend class="label">Agent</legend>
+        <div class="segmented" id="c-agents" role="radiogroup" aria-label="Agent"></div>
+        <p class="field-hint" id="c-agent-hint"></p>
+      </fieldset>
+
+      <details class="disclosure" id="c-context">
+        <summary>
+          <svg class="icon" aria-hidden="true"><use href="#i-chevron-right"/></svg>
+          <span>Context</span>
+          <span class="disclosure-hint" id="c-context-hint">session, working directory, environment</span>
+        </summary>
+        <div class="disclosure-body">
+          <div class="field-row">
+            <div class="field">
+              <label class="label" for="c-session">Session <span class="optional">optional</span></label>
+              <input class="input mono" id="c-session" list="c-session-list" autocomplete="off"
+                     spellcheck="false" placeholder="e.g. preserve">
+              <datalist id="c-session-list"></datalist>
+              <p class="field-hint">Groups related tasks so you can follow one line of work.</p>
+            </div>
+            <div class="field">
+              <label class="label" for="c-dir">Working directory <span class="optional">optional</span></label>
+              <input class="input mono" id="c-dir" autocomplete="off" spellcheck="false"
+                     placeholder="/home/you/project" aria-describedby="c-dir-hint">
+              <p class="field-hint" id="c-dir-hint">Where the agent runs. Must exist and be writable.</p>
+            </div>
+          </div>
+          <div class="field">
+            <span class="label">Environment variables <span class="optional">optional</span></span>
+            <div class="env-rows" id="c-env"></div>
+            <button class="btn btn-ghost btn-sm" type="button" id="c-env-add">
+              <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>Add variable
+            </button>
+          </div>
+        </div>
+      </details>
+
+      <p class="form-error" id="c-error" role="alert" hidden></p>
+    </div>
+
+    <footer class="dialog-foot">
+      <span class="kbd-hint"><kbd>Ctrl</kbd><kbd>Enter</kbd> to queue</span>
+      <button class="btn" type="button" data-close>Cancel</button>
+      <button class="btn btn-primary" type="submit" id="c-submit">Queue task</button>
+    </footer>
+  </form>
+</dialog>

@@ -1,0 +1,75 @@
+.PHONY: help install setup run run-worker run-bot run-dashboard stop status clean lint test dev
+
+# Default target
+help: ## Show this help message
+	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-22s\033[0m %s\n", $$1, $$2}'
+
+# ------------------------------------------------------------
+# Setup
+# ------------------------------------------------------------
+install: ## Create venv and install Python dependencies
+	python3 -m venv .venv
+	.venv/bin/pip install -r requirements.txt
+
+setup: install ## First-time setup: copy .env.example to .env if missing
+	@if [ ! -f .env ]; then \
+		cp .env.example .env; \
+		echo ""; \
+		echo "Created .env. Edit it now with your TELEGRAM_BOT_TOKEN and DASHBOARD_PASSWORD."; \
+		echo ""; \
+	else \
+		echo ".env already exists."; \
+	fi
+
+# ------------------------------------------------------------
+# Run
+# ------------------------------------------------------------
+run: ## Start all services (worker, bot, dashboard) in parallel
+	@if [ ! -f .env ]; then \
+		echo "Error: .env not found. Run 'make setup' first."; \
+		exit 1; \
+	fi
+	@echo "Starting Agent Orchestrator (worker + bot + dashboard)..."
+	./run_worker.sh & \
+	./run_bot.sh & \
+	./run_dashboard.sh & \
+	wait
+
+dev: run ## Alias for run
+
+run-worker: ## Start only the task worker (runs tasks from the queue)
+	./run_worker.sh
+
+run-bot: ## Start only the Telegram bot (receives /task commands)
+	./run_bot.sh
+
+run-dashboard: ## Start only the web dashboard (http://<ip>:5000)
+	./run_dashboard.sh
+
+# ------------------------------------------------------------
+# Manage
+# ------------------------------------------------------------
+stop: ## Stop all running orchestrator processes
+	-pkill -f worker.py 2>/dev/null || true
+	-pkill -f bot.py 2>/dev/null || true
+	-pkill -f dashboard.py 2>/dev/null || true
+	@echo "Stopped all orchestrator processes."
+
+status: ## Show whether worker, bot, and dashboard are running
+	@pgrep -f worker.py > /dev/null 2>&1 && echo "worker: running" || echo "worker: stopped"
+	@pgrep -f bot.py > /dev/null 2>&1 && echo "bot: running" || echo "bot: stopped"
+	@pgrep -f dashboard.py > /dev/null 2>&1 && echo "dashboard: running" || echo "dashboard: stopped"
+
+# ------------------------------------------------------------
+# Maintenance
+# ------------------------------------------------------------
+clean: ## Remove venv, cache, and database
+	rm -rf __pycache__ .venv orchestrator.db
+	@echo "Cleaned up."
+
+lint: ## Check that all Python files compile
+	python3 -m py_compile db.py worker.py bot.py app.py dashboard.py agents.py
+	@echo "All Python files compile OK."
+
+test: lint ## Run the dashboard test suite (isolated DB, worker disabled)
+	.venv/bin/python -m unittest discover -s tests -v

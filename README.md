@@ -1,0 +1,646 @@
+# Local Agent Orchestrator
+
+Run tasks on your machine through different AI agents (shell, Python, OpenCode, Claude Code, Codex), get notified when they finish, and assign new tasks remotely from your phone via **Telegram** or a **web dashboard**.
+
+Think of it as a personal, self-hosted "agent control center" that runs entirely on your machine — no cloud account required.
+
+---
+
+## What it does
+
+| From your phone | What happens |
+|-----------------|--------------|
+| Send `/task claude write a script` via Telegram | The task is queued, Claude Code runs it on your machine, and you get a Telegram message when it's done |
+| Open `http://<tailscale-ip>:5000` on your phone's browser | A mobile-friendly dashboard lets you add, view, cancel, and mark tasks complete |
+
+### Supported agents
+
+| Agent | What it runs | How to enable |
+|-------|-------------|---------------|
+| `shell` | Any shell command (`ls`, `pytest`, `git status`, etc.) | Built-in — always available |
+| `python` | Python functions (`python:my_module.my_func`) | Built-in — always available |
+| `claude` | Claude Code (`claude -p "..."`) | Install the `claude` CLI |
+| `codex` | OpenAI Codex (`codex exec "..."`) | Install the `codex` CLI |
+| `opencode` | OpenCode (`opencode run "..."`) | Install the `opencode` CLI |
+
+---
+
+## Architecture
+
+```
+Your Phone ──┬── Telegram bot ───► bot.py ──────────┐
+             └── Web dashboard ───► dashboard.py ───┼──► SQLite queue (orchestrator.db)
+                                                      │
+                                                    worker.py (polls queue, dispatches to agent)
+                                                      │
+                                                      ├─► shell / python / claude / codex / opencode
+                                                      │
+                                                      └──► Telegram notification (done/failed)
+```
+
+---
+
+## Prerequisites
+
+- A machine running Linux, macOS, or Windows (with WSL)
+- Python 3.8+
+- A Telegram account
+- (Optional) Tailscale for secure remote access from outside your home network
+
+---
+
+## Step 1: Create a Telegram bot
+
+1. Open the **Telegram** app on your phone
+2. Search for **@BotFather** and start a chat
+3. Send `/newbot`
+4. Give your bot a name (e.g. `My Agent Bot`)
+5. Give it a username (must end in `bot`, e.g. `my_agent_orchestrator_bot`)
+6. BotFather will reply with a token like:
+   `123456789:ABCdefGHIjklMNOpqrsTUVwxyz`
+   **Copy this token — you'll need it in `.env`**
+7. Open a chat with **your new bot** (search for its username) and send `/start`
+   - This registers your chat ID so the bot knows where to send notifications
+
+---
+
+## Step 2: Clone and install
+
+```bash
+# 1. Get the code
+git clone <your-repo-url> agent-orchestrator
+cd agent-orchestrator
+
+# 2. Copy the environment example
+cp .env.example .env
+
+# 3. Edit .env and add your Telegram bot token
+#    Use nano, vim, or any text editor:
+nano .env
+```
+
+Your `.env` should look like:
+
+```
+TELEGRAM_BOT_TOKEN=123456789:ABCdefGHIjklMNOpqrsTUVwxyz
+DASHBOARD_PASSWORD=your-strong-password-here
+```
+
+> ⚠️ **Never share your `.env` file.** It contains your bot token and dashboard password.
+
+### Install Python dependencies
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+---
+
+## Step 3: Install the CLIs for the agents you want
+
+Install only the agents you plan to use. The worker auto-detects which CLIs are installed.
+
+| Agent | Install command | Binary detected |
+|-------|----------------|-----------------|
+| **shell** | Built-in — no install needed | Always available |
+| **python** | Built-in — no install needed | Always available |
+| **Claude Code** | `npm install -g @anthropic/claude-code` | `claude` |
+| **Codex** | `npm install -g @openai/codex` | `codex` |
+| **OpenCode** | Follow OpenCode installation instructions | `opencode` |
+
+Example (Node.js must be installed):
+
+```bash
+npm install -g @anthropic/claude-code
+npm install -g @openai/codex
+```
+
+Verify they're available:
+
+```bash
+which claude   # should print a path
+which codex    # should print a path
+```
+
+---
+
+## Step 4: Set up secure remote access (Tailscale)
+
+If you want to access your dashboard from outside your home WiFi (e.g. on mobile data), use **Tailscale**. It creates a private encrypted network — no open ports, no public IP exposure.
+
+### On your machine (Linux/macOS):
+
+```bash
+curl -fsSL https://tailscale.com/install.sh | sh
+sudo tailscale up
+```
+
+Follow the link it prints to authenticate in a browser.
+
+Then get your machine's Tailscale IP:
+
+```bash
+tailscale ip -4
+# Example output: 100.64.0.1
+```
+
+### On your phone:
+
+1. Install **Tailscale** from the Google Play Store or Apple App Store
+2. Log in with the same Tailscale account
+3. Connect to the network
+
+Now you can reach your machine at `http://100.64.0.1:5000` (use your actual Tailscale IP) from anywhere.
+
+> If you're only using the orchestrator on the same WiFi, you can skip Tailscale and use your machine's local IP (e.g. `192.168.1.50:5000`). However, this is **unencrypted** and only works on the same network.
+
+---
+
+## Step 5: Run the components
+
+Open three terminal windows (or use `tmux`/`screen`):
+
+### Terminal 1 — Worker (runs the tasks)
+
+```bash
+cd agent-orchestrator
+source .venv/bin/activate
+./run_worker.sh
+```
+
+You should see:
+```
+[Worker] Started. Agents: claude, codex, opencode, python, shell. Polling every 5s...
+```
+
+### Terminal 2 — Telegram bot (receives commands from your phone)
+
+```bash
+cd agent-orchestrator
+source .venv/bin/activate
+./run_bot.sh
+```
+
+You should see:
+```
+[Bot] Started. Listening for commands...
+```
+
+### Terminal 3 — Web dashboard (mobile UI)
+
+```bash
+cd agent-orchestrator
+source .venv/bin/activate
+./run_dashboard.sh
+```
+
+You should see:
+```
+ * Running on http://0.0.0.0:5000
+```
+
+Open `http://<your-tailscale-ip>:5000` on your phone's browser. Log in with username (anything) and the `DASHBOARD_PASSWORD` from `.env`.
+
+---
+
+## Step 6: Send your first task
+
+### Via Telegram
+
+Open your bot's chat and send:
+
+```
+/task shell ls -la
+```
+
+You should receive:
+```
+✅ Task #1 [shell] Completed
+<b>ls -la</b>
+
+<code>total 12
+drwxrwxr-x  2 user user 4096 ...
+...
+</code>
+```
+
+### Via web dashboard
+
+1. Open `http://<tailscale-ip>:5000`
+2. Log in
+3. Select an agent from the dropdown (e.g. `claude`)
+4. Type your command (e.g. `write a hello world python script`)
+5. Click **Add Task**
+6. Watch the status change from `pending` → `running` → `completed`
+
+---
+
+## Task format reference
+
+### Telegram commands
+
+```
+/task <agent> [--session <session_id>] [--dir <working_dir>] [--env KEY=val,KEY2=val2] <command>
+
+/task shell ls -la
+/task shell --session my-session ls -la
+/task shell --dir /home/devahmad/Desktop/preserve pytest tests/
+/task claude write a python script that reads a CSV file
+/task claude --session project-alpha --dir /home/devahmad/projects/project-alpha write a python script
+/task claude --env NODE_ENV=production,API_KEY=xxx --dir /home/devahmad/Desktop/preserve check uncommitted files
+/task codex explain how this function works
+/task opencode --session preserve-session-1 --dir /home/devahmad/Desktop/preserve check if refactor is done
+/task python:my_tasks.hello
+/task python:./scripts/process.py:run
+/task agents        # list available agents
+/status             # show recent tasks
+/sessions           # list all sessions
+/sessions <agent>   # filter sessions by agent (e.g. opencode, claude, codex)
+/sessions <agent> <keyword>   # filter sessions by agent + keyword
+/sessions <session_id>   # detail view for a specific session
+/processes          # show running agent processes on this machine
+/register <session_id> [agent]   # register an existing session
+/check [agent]      # probe agent capabilities (file writes, package managers, git, network)
+/done 3             # mark task #3 complete
+/task cancel 3      # cancel task #3 (not yet implemented via Telegram)
+```
+
+If you omit the agent, it defaults to `shell`.
+
+### Python tasks
+
+Create a file `my_tasks.py`:
+
+```python
+def hello():
+    return "Hello from Python task!"
+
+def process_data(filename):
+    with open(filename) as f:
+        return f.read().upper()
+```
+
+Then queue:
+
+```
+/task python:my_tasks.hello
+/task python:my_tasks.process_data
+/task python:./my_tasks.py:process_data
+```
+
+The worker imports the module, calls the function, and returns its output as the task response.
+
+---
+
+## Agent Capability Checks
+
+Agents need the right environment to perform the actions you assign them. Before assigning complex tasks, verify what each agent can do:
+
+```
+/check                    # check shell agent (default)
+/check opencode           # check OpenCode specifically
+/check claude             # check Claude Code specifically
+/check codex              # check Codex specifically
+```
+
+The check probes:
+- **File write** — can the agent create and delete files?
+- **Package managers** — are `pnpm`, `npm`, `yarn` available?
+- **Git** — is `git` installed and what version?
+- **Agent binary** — is the agent CLI on PATH?
+- **Network** — can DNS resolve external registries?
+
+If a check fails, the agent won't be able to perform tasks requiring that capability. Install missing tools or adjust permissions before assigning those tasks.
+
+### What agents are allowed to do
+
+Tasks run unattended, so there is nobody to answer a permission prompt — anything an agent would normally ask about is refused. To let agents actually do the work, the orchestrator starts each CLI with these defaults:
+
+| Agent | Started as | What that allows |
+|-------|-----------|------------------|
+| `claude` | `claude -p --permission-mode acceptEdits --allowedTools … --disallowedTools …` | Edit and create files, run any shell command (`pnpm`, `npx`, `git`, tests), fetch web pages. **Denied:** reading or editing `.env`, `.env.local`, `.env.*.local`, `.env.production`; reading `~/.ssh`, `~/.aws`, `~/.gnupg`; `sudo` |
+| `codex` | `codex exec --sandbox workspace-write --skip-git-repo-check -c sandbox_workspace_write.network_access=true` | Write inside the task's working directory only, run commands, use the network. Writes outside the working directory are blocked by Codex's sandbox |
+| `opencode` | `opencode run --auto` | Everything not explicitly denied in your OpenCode config (`~/.config/opencode/opencode.jsonc` → `permission`) |
+
+The exact command for each agent is shown on the dashboard's **Agents** page.
+
+To change what an agent may do, set the matching variable in `.env`; it **replaces** the default arguments:
+
+```
+CLAUDE_ARGS=-p --permission-mode acceptEdits --allowedTools "Read,Grep,Glob"
+CODEX_ARGS=exec --sandbox read-only --skip-git-repo-check
+OPENCODE_ARGS=
+```
+
+Limits worth knowing:
+
+- Claude's secret protection covers its file tools. A shell command such as `cat .env` is not blocked by it — don't point agents at directories whose secrets you can't afford to expose, and add your own `--disallowedTools` rules for anything else sensitive.
+- Codex and OpenCode have no built-in secrets deny-list here; restrict them through their own config if you need one.
+- Agents are stopped after `CLAUDE_TIMEOUT` / `CODEX_TIMEOUT` / `OPENCODE_TIMEOUT` seconds (default 3600). A stopped task reports "Timed out" as its result.
+
+### Working directory validation
+
+The orchestrator validates the `--dir` path before dispatching. If the directory doesn't exist, isn't accessible, or isn't writable, the task fails immediately with a clear error instead of the agent struggling in the wrong place.
+
+### Environment variables
+
+Pass secrets and configuration to agents via `--env`:
+
+```
+/task claude --env NODE_ENV=production,API_KEY=sk-...,DEBUG=1 --dir /home/devahmad/Desktop/preserve check the build
+```
+
+Format: `KEY=val,KEY2=val2` (comma-separated). These are merged into the agent's process environment alongside your existing shell environment.
+
+---
+
+## Session-based task tracking (OpenCode)
+
+If you use OpenCode with long-running sessions (e.g. a project under `Desktop/preserve`), you can group tasks by **session_id** and check whether a session is busy before assigning new work.
+
+### How it works
+
+1. Start OpenCode in your project directory:
+   ```bash
+   cd Desktop/preserve
+   opencode
+   ```
+
+2. From your phone (Telegram), assign a task to that session:
+   ```
+   /task opencode --session preserve-session-1 --dir /home/devahmad/Desktop/preserve check if the refactor is complete
+   ```
+   - `opencode` = the agent
+   - `--session preserve-session-1` = the session_id (optional, works for all agents)
+   - `--dir /home/devahmad/Desktop/preserve` = the working directory where the command runs
+   - `check if the refactor is complete` = the prompt sent to OpenCode
+
+   **For a new project (e.g. zerp) where you haven't started anything yet:**
+   ```
+   /task claude --session zerp --dir /home/devahmad/Desktop/zerp write a python script that scrapes example.com
+   ```
+   The orchestrator launches `claude` inside `/home/devahmad/Desktop/zerp` automatically.
+
+3. Check the session status:
+   ```
+   /sessions preserve-session-1
+   ```
+
+   **Don't know the session ID?** List all sessions:
+   ```
+   /sessions
+   ```
+
+   **Filter by agent:**
+   ```
+   /sessions opencode
+   /sessions claude
+   /sessions codex
+   ```
+
+   **Filter by agent + keyword in session name:**
+   ```
+   /sessions opencode preserve
+   /sessions claude zerp
+   ```
+
+   **Detail view for a specific session:**
+   ```
+   /sessions preserve-session-1
+   ```
+
+   This shows every session with its latest status and whether it's busy.
+
+   Example response:
+   ```
+   📋 Session: preserve-session-1
+   🔄 Busy: Yes
+
+   🔄 #5 [opencode] [running] check if the refactor is complete
+   ✅ #3 [opencode] [completed] summarize current state → Refactor 80% done
+   ⏳ #1 [opencode] [pending] run tests
+   ```
+
+4. If the session is **not busy**, assign the next task:
+   ```
+   /task opencode preserve-session-1 implement the new feature X
+   ```
+
+### Dashboard
+
+In the web dashboard, open **Context** in the New task dialog and enter a session id (existing sessions are suggested). The **Sessions** page shows every session, whether it is busy, and its full task timeline — with a button to queue the next task straight into it.
+
+---
+
+## Discovering and registering existing sessions
+
+If you started an agent session directly in the terminal (e.g. `cd Desktop/preserve && opencode`), the orchestrator doesn't know about it yet. You can discover and register it:
+
+### 1. List running agent processes
+
+From Telegram:
+```
+/processes
+```
+
+This scans the system for running `opencode`, `claude`, and `codex` processes and shows them with their PIDs and command lines.
+
+Example output:
+```
+🖥️ Running agent processes:
+
+• opencode: 12345 opencode
+• claude: 12346 claude
+```
+
+### 2. Register an existing session
+
+Once you know the session name (e.g. `preserve-session-1`), register it:
+
+```
+/register preserve-session-1 opencode
+```
+
+This creates a placeholder task so the session appears in `/sessions` and you can track it alongside your orchestrator-queued tasks.
+
+### 3. Check the session
+
+```
+/sessions preserve-session-1
+```
+
+Now you can assign new tasks to it:
+```
+/task opencode --session preserve-session-1 implement feature X
+```
+
+---
+
+## Web dashboard
+
+Open `http://<ip>:5000` and sign in (any username, `DASHBOARD_PASSWORD` as the password). It works on desktop and phone, in dark or light theme, and refreshes itself — every 2.5s while something is queued or running, every 8s when idle.
+
+| Page | What it's for |
+|------|---------------|
+| **Overview** (`/`) | What's running and queued right now, a quick-launch bar, the latest results, and which sessions are busy |
+| **Tasks** (`/tasks`) | Every task, grouped by day. Filter by state or agent and search commands, sessions and directories. Filters live in the URL, so they can be bookmarked |
+| **Task** (`/task/<id>`) | The prompt, the full result or error, timing, and the chain of follow-ups it belongs to |
+| **Sessions** (`/sessions`) | Each session with whether it is busy, plus a per-session timeline (`/sessions/<id>`) |
+| **Agents** (`/agents`) | The agents registered on this machine, how each is invoked, its timeout and usage |
+
+### Queueing a task
+
+Press **New task** (or `C`) anywhere. Enter a command or prompt, pick an agent, and optionally open **Context** to set a session, a working directory and environment variables. `Ctrl`+`Enter` queues it. On the Overview you can also type straight into the quick-launch bar.
+
+`/?new=1&agent=claude&session=my-project` opens the composer prefilled — handy as a phone home-screen bookmark.
+
+### Task actions
+
+| Action | What it does |
+|--------|--------------|
+| **Follow up** | Queues a new task linked to this one (`parent_task_id`), starting from the same agent, session and directory |
+| **Run again** | Opens the composer with the same command, agent, session, directory and environment |
+| **Mark done** | Marks a task completed by hand, replacing its recorded output |
+| **Cancel** | Removes a queued task from the queue. For a task that is already running it only marks it cancelled — the agent process is not interrupted |
+| **Delete** (task) | On a task's page, or the trash icon on any task row. Removes that one task; its session and the session's other tasks stay. Refused while it is running. Follow-ups are kept and re-attached to the deleted task's parent |
+| **Delete session** | On a session's page or the Sessions list. Permanently deletes every task in the session (prompts and results). Refused while a task in it is running; queued tasks are removed and never run. Files agents changed on disk are untouched |
+
+### Follow-up chains
+
+Follow-ups build a chain you can trace from any task's detail page:
+
+```
+#5: check uncommitted files in zerp
+  └── #8: fix the bugs found      (follow-up of #5)
+        └── #12: test the fixes   (follow-up of #8)
+```
+
+### Things to know
+
+- **Results are not streamed.** A task's output appears when the agent finishes.
+- **"Elapsed" is queued → finished.** There is no separate start timestamp, so it includes time spent waiting in the queue.
+- **A non-zero exit code is still recorded as "Completed".** Only an exception inside the worker, or a cancel, produces a failed/cancelled task. Read the result to confirm an agent actually succeeded.
+- Keyboard: `C` new task, `/` focus search, `Esc` close a dialog.
+
+---
+
+## Running as a background service (systemd, Linux)
+
+If you want the worker and bot to run continuously:
+
+Create `/etc/systemd/system/agent-orchestrator-worker.service`:
+
+```ini
+[Unit]
+Description=Agent Orchestrator Worker
+After=network.target
+
+[Service]
+Type=simple
+User=your-username
+WorkingDirectory=/home/your-username/agent-orchestrator
+Environment=PATH=/home/your-username/agent-orchestrator/.venv/bin
+ExecStart=/home/your-username/agent-orchestrator/.venv/bin/python worker.py
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Create `/etc/systemd/system/agent-orchestrator-bot.service`:
+
+```ini
+[Unit]
+Description=Agent Orchestrator Telegram Bot
+After=network.target
+
+[Service]
+Type=simple
+User=your-username
+WorkingDirectory=/home/your-username/agent-orchestrator
+Environment=PATH=/home/your-username/agent-orchestrator/.venv/bin
+ExecStart=/home/your-username/agent-orchestrator/.venv/bin/python bot.py
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Then:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now agent-orchestrator-worker
+sudo systemctl enable --now agent-orchestrator-bot
+```
+
+---
+
+## Security checklist
+
+- [ ] `.env` contains a strong `DASHBOARD_PASSWORD` (not the default)
+- [ ] `.env` is **not** committed to git (add it to `.gitignore`)
+- [ ] Tailscale is used for remote access (no open ports on your router)
+- [ ] `worker.py` is **not** run as root
+- [ ] Only install CLIs you actually need
+- [ ] Review tasks before sending them to `claude`/`codex`/`opencode` — they can run arbitrary code on your machine
+- [ ] Agents edit files and run commands without asking (see *What agents are allowed to do*) — anyone who can reach the dashboard or message the bot can use that
+
+### `.gitignore`
+
+```
+.env
+.venv/
+__pycache__/
+*.pyc
+orchestrator.db
+```
+
+---
+
+## Troubleshooting
+
+| Problem | Fix |
+|---------|-----|
+| Bot doesn't respond | Make sure you sent `/start` to **your bot** (not BotFather) |
+| Dashboard asks for password | Enter username (anything) and `DASHBOARD_PASSWORD` from `.env` |
+| Task fails with "command not found" | Install the CLI for that agent (see Step 3) |
+| "Worker offline" in dashboard | The dashboard runs its own background worker; if it shows offline, restart `./run_dashboard.sh` |
+| Can't reach dashboard from phone | Use Tailscale IP (`tailscale ip -4`), not `localhost` |
+| Old failed tasks in database | Delete `orchestrator.db` and restart to reset |
+
+## File layout
+
+```
+agent-orchestrator/
+├── agents.py       # Agent adapter registry (shell, python, claude, codex, opencode)
+├── app.py          # Background worker loop for dashboard
+├── bot.py          # Telegram bot (receives commands)
+├── dashboard.py    # Flask web dashboard: page routes, JSON API, auth
+├── templates/      # Page shells (base layout, composer dialog, icons)
+├── static/css/     # tokens.css (design tokens), app.css (components), views.css (pages)
+├── static/js/      # lib, shell (polling), composer, components, pages/*
+├── tests/          # Dashboard tests (run with `make test`)
+├── db.py           # SQLite task queue (orchestrator.db)
+├── worker.py       # Task runner + dispatcher (polls queue, runs agents)
+├── run_bot.sh
+├── run_worker.sh
+├── run_dashboard.sh
+├── .env.example
+├── .env            # YOUR secrets — never share
+├── requirements.txt
+├── README.md
+└── orchestrator.db # SQLite database (created automatically)
+```
+
+---
+
+## Support
+
+This is a self-hosted tool. You run it on your own machine. If you encounter issues:
+
+1. Check the terminal output of `worker.py` and `bot.py` for errors
+2. Verify the CLI binaries are installed (`which claude`, `which codex`, etc.)
+3. Make sure `.env` has the correct `TELEGRAM_BOT_TOKEN` and `DASHBOARD_PASSWORD`

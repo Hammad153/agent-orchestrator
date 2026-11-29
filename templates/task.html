@@ -1,0 +1,8 @@
+{% extends "base.html" %}
+{% block title %}Task #{{ boot.task_id }} · Orchestrator{% endblock %}
+{% block crumbs %}
+<a class="crumb" href="/tasks">Tasks</a>
+<svg class="icon crumb-sep" aria-hidden="true"><use href="#i-chevron-right"/></svg>
+<h1 class="crumb-title mono">#{{ boot.task_id }}</h1>
+{% endblock %}
+{% block content %}<div class="view view-task" id="view" aria-busy="true"></div>{% endblock %}
