@@ -11,4 +11,4 @@ set -a
 . .env
 set +a
 
-python3 worker.py
+.venv/bin/python3 worker.py

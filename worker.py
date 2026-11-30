@@ -6,7 +6,7 @@ import requests
 
 import service
 from agents import list_adapters
-from db import get_config
+from db import get_config, init_db
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", "5"))
@@ -57,6 +57,7 @@ def notify_finished(task: dict, result: dict):
 
 
 def main():
+    init_db()
     print(f"[Worker] Started. Agents: {', '.join(list_adapters())}. Polling every {POLL_INTERVAL}s...")
     while True:
         if not service.run_next_task(on_finished=notify_finished):

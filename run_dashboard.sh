@@ -11,4 +11,4 @@ set -a
 . .env
 set +a
 
-python3 dashboard.py
+.venv/bin/python3 dashboard.py

@@ -11,4 +11,4 @@ set -a
 . .env
 set +a
 
-python3 bot.py
+.venv/bin/python3 bot.py
