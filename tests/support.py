@@ -12,7 +12,10 @@ import db  # noqa: E402
 TMP_DIR = tempfile.mkdtemp(prefix="orchestrator-test-")
 db.DB_PATH = os.path.join(TMP_DIR, "bootstrap.db")
 
+import attachments  # noqa: E402
 import chat_store  # noqa: E402
+
+attachments.ATTACHMENTS_DIR = os.path.join(TMP_DIR, "attachments")   # never the real folder
 
 
 class IsolatedDbTestCase(unittest.TestCase):

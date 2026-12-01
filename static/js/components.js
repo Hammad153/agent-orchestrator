@@ -18,6 +18,20 @@ export const sessionChip = (sessionId) =>
   h('a', { class: 'chip chip-link', href: sessionUrl(sessionId), title: `Session ${sessionId}` },
     icon('sessions'), h('span', {}, sessionId));
 
+const PRIORITY_LABEL = { high: 'High', normal: 'Normal', low: 'Low' };
+const PRIORITY_ICON = { high: 'i-flame', normal: 'i-dot', low: 'i-slow' };
+
+export const priorityLabel = (task) => PRIORITY_LABEL[task.priority] || 'Normal';
+
+export const priorityIcon = (task) => PRIORITY_ICON[task.priority] || PRIORITY_ICON.normal;
+
+export const priorityChip = (task) => {
+  const p = task.priority || 'normal';
+  if (p === 'normal') return null; // the default: no extra visual noise
+  return h('span', { class: `chip chip-priority chip-priority-${p}`, title: `Priority: ${PRIORITY_LABEL[p]}` },
+    icon(PRIORITY_ICON[p]), h('span', {}, PRIORITY_LABEL[p]));
+};
+
 // -------------------------------------------------------------- actions
 
 export function followUp(task) {
@@ -26,10 +40,11 @@ export function followUp(task) {
     agent: task.agent,
     session_id: task.session_id,
     working_dir: task.working_dir,
+    priority: task.priority,
   });
 }
 
-export function runAgain(task, env) {
+export function runAgain(task, env, attachments = []) {
   openComposer({
     title: `Run #${task.id} again`,
     command: task.command,
@@ -37,6 +52,8 @@ export function runAgain(task, env) {
     session_id: task.session_id,
     working_dir: task.working_dir,
     env,
+    attachments,
+    priority: task.priority,
   });
 }
 
@@ -165,7 +182,8 @@ function rowSub(task, state) {
 }
 
 /** One task as a scannable row. `hide` drops chips the page already implies. */
-export function taskRow(task, { hide = [], lastInSession = false } = {}) {
+export function taskRow(task, { hide = [], lastInSession = false, selectable = false,
+                                selected = new Set(), onToggle } = {}) {
   const state = taskState(task);
   const actions = [
     h('button', { class: 'icon-btn', type: 'button', title: 'Follow up', 'aria-label': `Follow up on task ${task.id}`, onclick: () => followUp(task) }, icon('follow')),
@@ -180,7 +198,10 @@ export function taskRow(task, { hide = [], lastInSession = false } = {}) {
       },
     }, icon('trash')),
   ];
-  return h('div', { class: 'row', dataset: { state } },
+  return h('div', { class: `row${selected.has(task.id) ? ' bulk-selected' : ''}`, dataset: { state } },
+    selectable && h('input', { type: 'checkbox', class: 'bulk-select', value: String(task.id),
+      checked: selected.has(task.id), 'aria-label': `Select task #${task.id}`,
+      onchange: () => onToggle && onToggle(task.id) }),
     signal(state),
     h('span', { class: 'row-id' }, `#${task.id}`),
     h('div', { class: 'row-main' },
@@ -190,6 +211,7 @@ export function taskRow(task, { hide = [], lastInSession = false } = {}) {
     h('div', { class: 'row-meta' },
       task.parent_task_id != null && h('span', { class: 'chip', title: `Follow-up to #${task.parent_task_id}` }, icon('follow'), h('span', {}, `#${task.parent_task_id}`)),
       !hide.includes('agent') && agentChip(task.agent),
+      priorityChip(task),
       !hide.includes('session') && task.session_id && sessionChip(task.session_id)),
     rowTime(task, state),
     h('div', { class: 'row-actions' }, actions));

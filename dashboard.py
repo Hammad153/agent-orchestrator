@@ -7,36 +7,71 @@ API below; all presentation lives in static/.
 from __future__ import annotations
 
 import functools
+import json
 import os
 import shlex
 import shutil
 
-from flask import Flask, abort, jsonify, render_template, request
+import db
+import logging_config
+from flask import Flask, abort, jsonify, render_template, request, send_file
 
 import agents as agent_registry
 import app as background
+import attachments
 import service
 from db import (
+    DEPEND_ALWAYS,
+    DEPEND_ON_FAILURE,
+    DEPEND_ON_SUCCESS,
+    PRIORITY_HIGH,
+    PRIORITY_LOW,
+    PRIORITY_NORMAL,
     SessionBusyError,
     TaskRunningError,
+    UnknownAttachmentError,
+    add_schedule,
     add_task,
+    add_template,
     complete_task,
+    delete_schedule,
     delete_session,
     delete_task,
+    delete_template,
+    execute_template,
     get_agent_stats,
+    get_audit_log,
+    get_attachment,
     get_children_tasks,
+    get_health,
+    get_metrics,
+    get_schedule,
     get_session_summaries,
+    get_task_attachments,
     get_task_by_id,
     get_task_counts,
+    get_template,
     get_tasks,
     init_db,
+    list_schedules,
+    list_templates,
+    reset_task_for_retry,
+    set_task_dependency,
+    set_task_priority,
+    update_schedule,
+    update_template,
+    validate_cron,
 )
+
+logger = logging_config.get_logger(__name__)
 
 init_db()
 background.start_background_worker()
 
 app = Flask(__name__)
 app.secret_key = os.getenv("FLASK_SECRET_KEY", "dev-secret-change-me")
+# One upload carries at most a task's worth of images; anything bigger is refused unread.
+app.config["MAX_CONTENT_LENGTH"] = attachments.MAX_IMAGES_PER_TASK * attachments.MAX_IMAGE_BYTES + 1024 * 1024
 
 
 def load_env():
@@ -92,6 +127,10 @@ COMMAND_PREVIEW_CHARS = 600
 # CLIs that agents.py registers only when the binary is on PATH.
 OPTIONAL_CLI_AGENTS = ("claude", "codex")
 
+# Uploads must carry this header. A form on another site cannot set it, so it
+# cannot make a signed-in browser upload files here.
+UPLOAD_HEADER = ("X-Requested-With", "orchestrator")
+
 
 def worker_running() -> bool:
     return background.worker_running()
@@ -129,6 +168,7 @@ def _describe_adapter(name: str) -> dict:
         "invocation": invocation,
         "binary": binary,
         "available": binary is None or shutil.which(binary) is not None,
+        "accepts_images": bool(adapter and adapter.accepts_images),
         "timeout": getattr(adapter, "timeout", None),
     }
 
@@ -162,9 +202,15 @@ def _status_payload() -> dict:
     }
 
 
+def _boot(page: str, **extra) -> dict:
+    """What every page's scripts start from."""
+    limits = {"max_count": attachments.MAX_IMAGES_PER_TASK, "max_bytes": attachments.MAX_IMAGE_BYTES,
+              "types": list(attachments.ACCEPTED_MIME_TYPES)}
+    return {"page": page, "agents": describe_agents(), "images": limits, **extra}
+
+
 def _page(template: str, page: str, **boot):
-    boot_data = {"page": page, "agents": describe_agents(), **boot}
-    return render_template(template, page=page, boot=boot_data)
+    return render_template(template, page=page, boot=_boot(page, **boot))
 
 
 # ------------------------------------------------------------------ pages
@@ -210,13 +256,36 @@ def agents_page():
     return _page("agents.html", "agents")
 
 
+@app.route("/templates")
+@require_auth
+def templates_page():
+    return _page("templates.html", "templates")
+
+
+@app.route("/schedules")
+@require_auth
+def schedules_page():
+    return _page("schedules.html", "schedules")
+
+
+@app.route("/audit")
+@require_auth
+def audit_page():
+    return _page("audit.html", "audit")
+
+
 @app.errorhandler(404)
 def not_found(_error):
     if not _is_authorized():
         return _unauthorized()  # unknown paths reveal nothing without the password
     if request.path.startswith("/api/"):
         return jsonify({"ok": False, "error": "not found"}), 404
-    return render_template("404.html", page="404", boot={"page": "404", "agents": describe_agents()}), 404
+    return render_template("404.html", page="404", boot=_boot("404")), 404
+
+
+@app.errorhandler(413)
+def too_large(_error):
+    return jsonify({"ok": False, "error": "That upload is too large."}), 413
 
 
 # -------------------------------------------------------------------- api
@@ -264,15 +333,61 @@ def api_add_task():
             return jsonify({"ok": False, "error": "parent_task_id must be an integer"}), 400
         if not get_task_by_id(parent_task_id):
             return jsonify({"ok": False, "error": "parent task not found"}), 404
-    task_id = add_task(
-        command,
-        agent=agent,
-        session_id=session_id,
-        working_dir=working_dir,
-        env_vars=env_vars,
-        parent_task_id=parent_task_id,
-    )
+    attachment_ids = data.get("attachment_ids") or []
+    if not isinstance(attachment_ids, list) or not all(isinstance(item, str) for item in attachment_ids):
+        return jsonify({"ok": False, "error": "attachment_ids must be a list of strings"}), 400
+    if len(attachment_ids) > attachments.MAX_IMAGES_PER_TASK:
+        return jsonify({"ok": False, "error": f"A task takes at most {attachments.MAX_IMAGES_PER_TASK} images."}), 400
+    if attachment_ids and not agent_registry.accepts_images(agent):
+        return jsonify({"ok": False, "error": f"The {agent} agent can’t take images. Remove them or pick another agent."}), 400
+    try:
+        task_id = add_task(
+            command,
+            agent=agent,
+            session_id=session_id,
+            working_dir=working_dir,
+            env_vars=env_vars,
+            parent_task_id=parent_task_id,
+            attachment_ids=attachment_ids,
+        )
+    except UnknownAttachmentError:
+        return jsonify({"ok": False, "error": "An attached image is no longer available. Attach it again."}), 400
     return jsonify({"ok": True, "task_id": task_id, "agent": agent, "session_id": session_id, "working_dir": working_dir})
+
+
+@app.route("/api/attachments", methods=["POST"])
+@require_auth
+def api_upload_attachments():
+    """Store images for a task that is about to be queued. Nothing is kept unless all are valid."""
+    if request.headers.get(UPLOAD_HEADER[0]) != UPLOAD_HEADER[1]:
+        return jsonify({"ok": False, "error": "uploads must come from the dashboard"}), 400
+    files = request.files.getlist("files")
+    if not files:
+        return jsonify({"ok": False, "error": "no images were sent"}), 400
+    if len(files) > attachments.MAX_IMAGES_PER_TASK:
+        return jsonify({"ok": False, "error": f"A task takes at most {attachments.MAX_IMAGES_PER_TASK} images."}), 400
+    blobs = []
+    for upload in files:
+        data = upload.read(attachments.MAX_IMAGE_BYTES + 1)
+        try:
+            attachments.check_image(data)
+        except attachments.AttachmentError as error:
+            return jsonify({"ok": False, "error": f"{upload.filename or 'An image'} can’t be attached: {error}."}), 400
+        blobs.append((data, upload.filename))
+    return jsonify({"ok": True, "attachments": [attachments.save_image(data, name) for data, name in blobs]})
+
+
+@app.route("/api/attachments/<attachment_id>")
+@require_auth
+def api_get_attachment(attachment_id):
+    row = get_attachment(attachment_id)
+    if not row or not os.path.isfile(row["path"]):
+        return jsonify({"ok": False, "error": "image not found"}), 404
+    # The type was verified from the file's own bytes when it was stored.
+    response = send_file(row["path"], mimetype=row["mime"], download_name=row["name"], max_age=3600)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Cache-Control"] = "private, max-age=3600"
+    return response
 
 
 @app.route("/api/task/<int:task_id>")
@@ -282,7 +397,8 @@ def api_get_task(task_id):
     if not task:
         return jsonify({"ok": False, "error": "task not found"}), 404
     children = get_children_tasks(task_id)
-    return jsonify({"ok": True, "task": task, "children": children})
+    images = [attachments.public(row) for row in get_task_attachments(task_id)]
+    return jsonify({"ok": True, "task": task, "children": children, "attachments": images})
 
 
 @app.route("/api/task/<int:task_id>", methods=["DELETE"])
@@ -336,6 +452,400 @@ def api_agents():
     agents = [{**agent, "stats": stats.get(agent["name"])} for agent in describe_agents()]
     missing = [name for name in OPTIONAL_CLI_AGENTS if name not in AGENTS]
     return jsonify({"ok": True, "agents": agents, "not_installed": missing})
+
+
+@app.route("/api/health")
+@require_auth
+def api_health():
+    """Operational health: distinguishes the dashboard being up from the worker
+    actually being able to run tasks."""
+    return jsonify({"ok": True, **get_health()})
+
+
+@app.route("/api/metrics")
+@require_auth
+def api_metrics():
+    """Operational metrics: task counts, durations, retries, workers, schedules."""
+    return jsonify({"ok": True, **get_metrics()})
+
+
+@app.route("/api/audit")
+@require_auth
+def api_audit():
+    """Recent audit trail events."""
+    limit = request.args.get("limit", 100, type=int)
+    limit = max(1, min(limit, 500))
+    return jsonify({"ok": True, "events": get_audit_log(limit)})
+
+
+# ---------------------------------------------------------------- task templates
+
+
+def _compact_template(template: dict) -> dict:
+    """Template safe for listings: env values are never echoed back."""
+    compact = dict(template)
+    if compact.get("env_vars"):
+        try:
+            env = json.loads(compact["env_vars"])
+            compact["env_vars"] = {k: "••••••••" for k in env}
+            compact["has_env"] = True
+        except (ValueError, TypeError):
+            compact["has_env"] = True
+    else:
+        compact["has_env"] = False
+        compact.pop("env_vars", None)
+    return compact
+
+
+@app.route("/api/templates", methods=["GET"])
+@require_auth
+def api_list_templates():
+    return jsonify({"ok": True, "templates": [_compact_template(t) for t in list_templates()]})
+
+
+@app.route("/api/templates", methods=["POST"])
+@require_auth
+def api_create_template():
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"ok": False, "error": "request body must be a JSON object"}), 400
+    name = str(data.get("name") or "").strip()
+    command = str(data.get("command") or "").strip()
+    agent = data.get("agent", "shell")
+    if not name:
+        return jsonify({"ok": False, "error": "name required"}), 400
+    if not command:
+        return jsonify({"ok": False, "error": "command required"}), 400
+    if not isinstance(agent, str) or agent not in AGENTS:
+        return jsonify({"ok": False, "error": f"agent must be one of {', '.join(AGENTS)}"}), 400
+    session_id = str(data.get("session_id") or "").strip() or None
+    working_dir = str(data.get("working_dir") or "").strip() or None
+    env_vars = data.get("env_vars")
+    if env_vars is not None and not isinstance(env_vars, dict):
+        return jsonify({"ok": False, "error": "env_vars must be an object"}), 400
+    max_retries = data.get("max_retries")
+    if max_retries is not None:
+        try:
+            max_retries = max(0, int(max_retries))
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "error": "max_retries must be an integer"}), 400
+    priority = data.get("priority", PRIORITY_NORMAL)
+    if priority not in (PRIORITY_LOW, PRIORITY_NORMAL, PRIORITY_HIGH):
+        priority = PRIORITY_NORMAL
+    try:
+        template_id = add_template(
+            name, command, agent=agent, working_dir=working_dir, session_id=session_id,
+            env_vars=env_vars, max_retries=max_retries, priority=priority,
+        )
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.exception("template creation failed")
+        return jsonify({"ok": False, "error": f"could not create template: {exc}"}), 400
+    db.audit_log("template_created", "task_template", template_id, None, {"name": name, "agent": agent})
+    return jsonify({"ok": True, "template_id": template_id}), 201
+
+
+@app.route("/api/templates/<int:template_id>")
+@require_auth
+def api_get_template(template_id):
+    template = get_template(template_id)
+    if not template:
+        return jsonify({"ok": False, "error": "template not found"}), 404
+    return jsonify({"ok": True, "template": _compact_template(template)})
+
+
+@app.route("/api/templates/<int:template_id>", methods=["PATCH"])
+@require_auth
+def api_update_template(template_id):
+    if not get_template(template_id):
+        return jsonify({"ok": False, "error": "template not found"}), 404
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"ok": False, "error": "request body must be a JSON object"}), 400
+    fields = {}
+    for key in ("name", "description", "command", "agent", "working_dir", "session_id",
+                "max_retries", "priority"):
+        if key in data:
+            fields[key] = data[key]
+    if "env_vars" in data:
+        env_vars = data["env_vars"]
+        if env_vars is not None and not isinstance(env_vars, dict):
+            return jsonify({"ok": False, "error": "env_vars must be an object"}), 400
+        fields["env_vars"] = env_vars
+    if "agent" in fields and (not isinstance(fields["agent"], str) or fields["agent"] not in AGENTS):
+        return jsonify({"ok": False, "error": "invalid agent"}), 400
+    if "priority" in fields and fields["priority"] not in (PRIORITY_LOW, PRIORITY_NORMAL, PRIORITY_HIGH):
+        return jsonify({"ok": False, "error": "invalid priority"}), 400
+    if not update_template(template_id, **fields):
+        return jsonify({"ok": False, "error": "nothing to update"}), 400
+    db.audit_log("template_updated", "task_template", template_id, None, {"fields": list(fields)})
+    return jsonify({"ok": True})
+
+
+@app.route("/api/templates/<int:template_id>", methods=["DELETE"])
+@require_auth
+def api_delete_template(template_id):
+    if not get_template(template_id):
+        return jsonify({"ok": False, "error": "template not found"}), 404
+    delete_template(template_id)
+    db.audit_log("template_deleted", "task_template", template_id, None)
+    return jsonify({"ok": True})
+
+
+@app.route("/api/templates/<int:template_id>/execute", methods=["POST"])
+@require_auth
+def api_execute_template(template_id):
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"ok": False, "error": "request body must be a JSON object"}), 400
+    overrides = data.get("overrides") or {}
+    if not isinstance(overrides, dict):
+        return jsonify({"ok": False, "error": "overrides must be an object"}), 400
+    try:
+        task_id = execute_template(template_id, overrides)
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 404
+    except db.UnknownAttachmentError:
+        return jsonify({"ok": False, "error": "An attached image is no longer available. Attach it again."}), 400
+    db.audit_log("template_executed", "task_template", template_id, None, {"task_id": task_id})
+    return jsonify({"ok": True, "task_id": task_id})
+
+
+# -------------------------------------------------------------------- schedules
+
+
+@app.route("/api/schedules", methods=["GET"])
+@require_auth
+def api_list_schedules():
+    return jsonify({"ok": True, "schedules": list_schedules()})
+
+
+@app.route("/api/schedules", methods=["POST"])
+@require_auth
+def api_create_schedule():
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"ok": False, "error": "request body must be a JSON object"}), 400
+    name = str(data.get("name") or "").strip()
+    cron_expr = str(data.get("cron_expr") or "").strip()
+    command = str(data.get("command") or "").strip()
+    agent = data.get("agent", "shell")
+    if not name:
+        return jsonify({"ok": False, "error": "name required"}), 400
+    if not validate_cron(cron_expr):
+        return jsonify({"ok": False, "error": "invalid cron expression"}), 400
+    if not command:
+        return jsonify({"ok": False, "error": "command required"}), 400
+    if agent not in AGENTS:
+        return jsonify({"ok": False, "error": "invalid agent"}), 400
+    timezone = str(data.get("timezone") or "UTC").strip() or "UTC"
+    session_id = str(data.get("session_id") or "").strip() or None
+    working_dir = str(data.get("working_dir") or "").strip() or None
+    env_vars = data.get("env_vars")
+    if env_vars is not None and not isinstance(env_vars, dict):
+        return jsonify({"ok": False, "error": "env_vars must be an object"}), 400
+    max_retries = data.get("max_retries")
+    if max_retries is not None:
+        try:
+            max_retries = max(0, int(max_retries))
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "error": "max_retries must be an integer"}), 400
+    priority = data.get("priority", PRIORITY_NORMAL)
+    if priority not in (PRIORITY_LOW, PRIORITY_NORMAL, PRIORITY_HIGH):
+        priority = PRIORITY_NORMAL
+    enabled = bool(data.get("enabled", True))
+    try:
+        schedule_id = add_schedule(
+            name, cron_expr, command, agent=agent, session_id=session_id, working_dir=working_dir,
+            env_vars=env_vars, max_retries=max_retries, priority=priority, enabled=enabled,
+            timezone=timezone,
+        )
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.exception("schedule creation failed")
+        return jsonify({"ok": False, "error": f"could not create schedule: {exc}"}), 400
+    return jsonify({"ok": True, "schedule_id": schedule_id}), 201
+
+
+@app.route("/api/schedules/<int:schedule_id>")
+@require_auth
+def api_get_schedule(schedule_id):
+    schedule = get_schedule(schedule_id)
+    if not schedule:
+        return jsonify({"ok": False, "error": "schedule not found"}), 404
+    return jsonify({"ok": True, "schedule": schedule})
+
+
+@app.route("/api/schedules/<int:schedule_id>", methods=["PATCH"])
+@require_auth
+def api_update_schedule(schedule_id):
+    if not get_schedule(schedule_id):
+        return jsonify({"ok": False, "error": "schedule not found"}), 404
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"ok": False, "error": "request body must be a JSON object"}), 400
+    fields = {}
+    for key in ("name", "cron_expr", "timezone", "command", "agent", "session_id",
+                "working_dir", "max_retries", "priority", "enabled"):
+        if key in data:
+            fields[key] = data[key]
+    if "cron_expr" in fields and not validate_cron(fields["cron_expr"]):
+        return jsonify({"ok": False, "error": "invalid cron expression"}), 400
+    if "agent" in fields and fields["agent"] not in AGENTS:
+        return jsonify({"ok": False, "error": "invalid agent"}), 400
+    if "priority" in fields and fields["priority"] not in (PRIORITY_LOW, PRIORITY_NORMAL, PRIORITY_HIGH):
+        return jsonify({"ok": False, "error": "invalid priority"}), 400
+    if "env_vars" in fields:
+        env_vars = fields["env_vars"]
+        if env_vars is not None and not isinstance(env_vars, dict):
+            return jsonify({"ok": False, "error": "env_vars must be an object"}), 400
+    if not update_schedule(schedule_id, **fields):
+        return jsonify({"ok": False, "error": "nothing to update"}), 400
+    db.audit_log("schedule_updated", "task_schedule", schedule_id, None, {"fields": list(fields)})
+    return jsonify({"ok": True})
+
+
+@app.route("/api/schedules/<int:schedule_id>", methods=["DELETE"])
+@require_auth
+def api_delete_schedule(schedule_id):
+    if not get_schedule(schedule_id):
+        return jsonify({"ok": False, "error": "schedule not found"}), 404
+    delete_schedule(schedule_id)
+    db.audit_log("schedule_deleted", "task_schedule", schedule_id, None)
+    return jsonify({"ok": True})
+
+
+@app.route("/api/schedules/<int:schedule_id>/run", methods=["POST"])
+@require_auth
+def api_run_schedule(schedule_id):
+    """Manually trigger one execution of a schedule right away."""
+    schedule = get_schedule(schedule_id)
+    if not schedule:
+        return jsonify({"ok": False, "error": "schedule not found"}), 404
+    env_vars = json.loads(schedule["env_vars"]) if schedule["env_vars"] else None
+    try:
+        task_id = add_task(
+            schedule["command"], agent=schedule["agent"],
+            session_id=schedule["session_id"], working_dir=schedule["working_dir"],
+            env_vars=env_vars, max_retries=schedule["max_retries"],
+            priority=schedule["priority"], actor="scheduler",
+        )
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.exception("manual schedule run failed")
+        return jsonify({"ok": False, "error": f"could not run schedule: {exc}"}), 400
+    db.mark_schedule_run(schedule_id, succeeded=True)
+    db.audit_log("schedule_manually_run", "task_schedule", schedule_id, None, {"task_id": task_id})
+    return jsonify({"ok": True, "task_id": task_id})
+
+
+# ----------------------------------------------------------------- task priority
+
+
+@app.route("/api/task/<int:task_id>/priority", methods=["PATCH"])
+@require_auth
+def api_set_task_priority(task_id):
+    if not get_task_by_id(task_id):
+        return jsonify({"ok": False, "error": "task not found"}), 404
+    data = request.get_json(silent=True) or {}
+    priority = data.get("priority")
+    if priority not in (PRIORITY_LOW, PRIORITY_NORMAL, PRIORITY_HIGH):
+        return jsonify({"ok": False, "error": "priority must be low, normal or high"}), 400
+    if not set_task_priority(task_id, priority):
+        return jsonify({"ok": False, "error": "only queued tasks can be re-prioritised"}), 409
+    db.audit_log("task_priority_changed", "task", task_id, None, {"priority": priority})
+    return jsonify({"ok": True})
+
+
+# ------------------------------------------------------------- task dependency
+
+
+@app.route("/api/task/<int:task_id>/dependency", methods=["PATCH"])
+@require_auth
+def api_set_task_dependency(task_id):
+    if not get_task_by_id(task_id):
+        return jsonify({"ok": False, "error": "task not found"}), 404
+    data = request.get_json(silent=True) or {}
+    depends_on = data.get("depends_on_task_id")
+    if depends_on is not None:
+        try:
+            depends_on = int(depends_on)
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "error": "depends_on_task_id must be an integer"}), 400
+    condition = data.get("dependency_condition", DEPEND_ALWAYS)
+    if condition not in (DEPEND_ALWAYS, DEPEND_ON_SUCCESS, DEPEND_ON_FAILURE):
+        return jsonify({"ok": False, "error": "invalid dependency condition"}), 400
+    if not set_task_dependency(task_id, depends_on, condition):
+        return jsonify({"ok": False, "error": "cannot set dependency (self-reference, cycle, or missing task)"}), 409
+    db.audit_log("task_dependency_changed", "task", task_id, None,
+                 {"depends_on_task_id": depends_on, "dependency_condition": condition})
+    return jsonify({"ok": True})
+
+
+# ------------------------------------------------------------------ bulk ops
+
+
+@app.route("/api/tasks/bulk", methods=["POST"])
+@require_auth
+def api_bulk_tasks():
+    """Cancel / retry / delete / mark-done for a selection of tasks.
+
+    Operations are processed independently; partial failures are reported per
+    task. Destructive actions require ``confirm: true``. Running tasks are
+    stopped before deletion.
+    """
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"ok": False, "error": "request body must be a JSON object"}), 400
+    task_ids = data.get("task_ids") or []
+    action = data.get("action")
+    confirm = bool(data.get("confirm"))
+    if not isinstance(task_ids, list) or not all(isinstance(i, int) for i in task_ids):
+        return jsonify({"ok": False, "error": "task_ids must be a list of integers"}), 400
+    if action not in ("cancel", "retry", "delete", "done"):
+        return jsonify({"ok": False, "error": "action must be cancel, retry, delete or done"}), 400
+    if action in ("delete", "done") and not confirm:
+        return jsonify({"ok": False, "error": "confirmation required for this action"}), 400
+
+    results = []
+    for task_id in task_ids:
+        task = get_task_by_id(task_id)
+        if not task:
+            results.append({"task_id": task_id, "ok": False, "error": "not found"})
+            continue
+        state = service.task_state(task)
+        try:
+            if action == "cancel":
+                outcome = service.stop_task(task_id)
+                results.append({"task_id": task_id, "ok": True, "outcome": outcome})
+                db.audit_log("task_cancelled", "task", task_id, None, {"outcome": outcome})
+            elif action == "retry":
+                if state not in ("failed", "cancelled"):
+                    results.append({"task_id": task_id, "ok": False, "error": "only failed or cancelled tasks can be retried"})
+                    continue
+                if not reset_task_for_retry(task_id):
+                    results.append({"task_id": task_id, "ok": False, "error": "could not retry"})
+                    continue
+                db.audit_log("task_retried", "task", task_id, None, {"manual": True})
+                results.append({"task_id": task_id, "ok": True, "outcome": "requeued"})
+            elif action == "delete":
+                if state == "running":
+                    service.stop_task(task_id)
+                try:
+                    delete_task(task_id)
+                    results.append({"task_id": task_id, "ok": True})
+                    db.audit_log("task_deleted", "task", task_id, None)
+                except TaskRunningError:
+                    results.append({"task_id": task_id, "ok": False, "error": "still running"})
+            elif action == "done":
+                if state == "running":
+                    results.append({"task_id": task_id, "ok": False, "error": "running tasks cannot be marked done"})
+                    continue
+                complete_task(task_id, output="Marked done via dashboard bulk action")
+                results.append({"task_id": task_id, "ok": True})
+                db.audit_log("task_marked_done", "task", task_id, None)
+        except Exception as exc:  # process independently, report partial failures
+            logger.exception("bulk %s on task %s failed", action, task_id)
+            results.append({"task_id": task_id, "ok": False, "error": str(exc)})
+    all_ok = all(r["ok"] for r in results)
+    return jsonify({"ok": all_ok, "results": results})
 
 
 if __name__ == "__main__":

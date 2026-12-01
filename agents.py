@@ -75,6 +75,7 @@ def _combine(result: subprocess.CompletedProcess) -> str:
 class AgentAdapter(ABC):
     name: str = "base"
     supports_resume: bool = False   # can it continue its own earlier conversation?
+    accepts_images: bool = False    # can a task for it come with images?
 
     def new_session_plan(self, title: str) -> SessionPlan | None:
         """A plan for a fresh conversation that can be resumed later. None if unsupported."""
@@ -94,7 +95,8 @@ class AgentAdapter(ABC):
 
     @abstractmethod
     def run(self, command: str, working_dir: str | None = None, env: dict | None = None,
-            on_start: OnStart | None = None, session: SessionPlan | None = None) -> TaskResult:
+            on_start: OnStart | None = None, session: SessionPlan | None = None,
+            images: list[str] | None = None) -> TaskResult:
         ...
 
 
@@ -133,7 +135,8 @@ class ShellAgent(AgentAdapter):
         self.timeout = timeout
 
     def run(self, command: str, working_dir: str | None = None, env: dict | None = None,
-            on_start: OnStart | None = None, session: SessionPlan | None = None) -> TaskResult:
+            on_start: OnStart | None = None, session: SessionPlan | None = None,
+            images: list[str] | None = None) -> TaskResult:
         ok, err = _validate_working_dir(working_dir)
         if not ok:
             return "", err or "", 1
@@ -153,7 +156,8 @@ class PythonAgent(AgentAdapter):
     name = "python"
 
     def run(self, command: str, working_dir: str | None = None, env: dict | None = None,
-            on_start: OnStart | None = None, session: SessionPlan | None = None) -> TaskResult:
+            on_start: OnStart | None = None, session: SessionPlan | None = None,
+            images: list[str] | None = None) -> TaskResult:
         ok, err = _validate_working_dir(working_dir)
         if not ok:
             return "", err or "", 1
@@ -188,6 +192,11 @@ class PythonAgent(AgentAdapter):
 class CliAgent(AgentAdapter):
     """Generic adapter that calls an external CLI binary with a prompt."""
 
+    accepts_images = True
+    # The CLI's own option for attaching an image file. Without one, the agent
+    # is told the files' paths in its prompt (service.py) and opens them itself.
+    image_flag: str | None = None
+
     def __init__(self, name: str, binary: str, args_template: list[str] | None = None, timeout: int = 600):
         self.name = name
         self.binary = binary
@@ -197,8 +206,14 @@ class CliAgent(AgentAdapter):
     def _session_args(self, session: SessionPlan | None) -> list[str]:
         return []
 
+    def _image_args(self, images: list[str] | None) -> list[str]:
+        if not self.image_flag:
+            return []
+        return [arg for path in images or [] for arg in (self.image_flag, path)]
+
     def run(self, command: str, working_dir: str | None = None, env: dict | None = None,
-            on_start: OnStart | None = None, session: SessionPlan | None = None) -> TaskResult:
+            on_start: OnStart | None = None, session: SessionPlan | None = None,
+            images: list[str] | None = None) -> TaskResult:
         ok, err = _validate_working_dir(working_dir)
         if not ok:
             return "", err or "", 1
@@ -206,7 +221,7 @@ class CliAgent(AgentAdapter):
             return "", f"CLI not found: {self.binary}", 1
         try:
             # "--" ends option parsing, so list-valued flags never swallow the prompt.
-            cmd = [self.binary, *self.args_template, *self._session_args(session), "--", command]
+            cmd = [self.binary, *self.args_template, *self._session_args(session), *self._image_args(images), "--", command]
             result = _run_process(cmd, timeout=self.timeout, cwd=working_dir, env=_build_env(env), on_start=on_start)
             return result.stdout or "", _combine(result), result.returncode
         except subprocess.TimeoutExpired:
@@ -244,6 +259,12 @@ class ClaudeAgent(CliAgent):
         return plan.resume_id or plan.new_id
 
 
+class CodexAgent(CliAgent):
+    """Codex, which takes images as real attachments to the prompt."""
+
+    image_flag = "--image"
+
+
 class OpencodeAgent(AgentAdapter):
     """OpenCode adapter.
 
@@ -253,6 +274,7 @@ class OpencodeAgent(AgentAdapter):
 
     name = "opencode"
     supports_resume = True
+    accepts_images = True
     LIST_TIMEOUT = 20
     LIST_DEPTH = 50
 
@@ -289,7 +311,8 @@ class OpencodeAgent(AgentAdapter):
         self.args = list(args or [])
 
     def run(self, command: str, working_dir: str | None = None, env: dict | None = None,
-            on_start: OnStart | None = None, session: SessionPlan | None = None) -> TaskResult:
+            on_start: OnStart | None = None, session: SessionPlan | None = None,
+            images: list[str] | None = None) -> TaskResult:
         ok, err = _validate_working_dir(working_dir)
         if not ok:
             return "", err or "", 1
@@ -306,7 +329,8 @@ class OpencodeAgent(AgentAdapter):
                 session_args = ["--session", session.resume_id]
             elif session and session.title:
                 session_args = ["--title", session.title]
-            cmd = ["opencode", "run", *self.args, *session_args, "--", prompt]
+            image_args = [arg for path in images or [] for arg in ("--file", path)]
+            cmd = ["opencode", "run", *self.args, *session_args, *image_args, "--", prompt]
             result = _run_process(cmd, timeout=self.timeout, cwd=working_dir, env=_build_env(env), on_start=on_start)
             return result.stdout or "", _combine(result), result.returncode
         except subprocess.TimeoutExpired:
@@ -333,12 +357,19 @@ def list_adapters() -> list[str]:
     return sorted(ADAPTERS.keys())
 
 
+def accepts_images(agent: str | None) -> bool:
+    """Can a task for this agent come with images? False for unknown agents."""
+    adapter = get_adapter(agent) if agent else None
+    return adapter is not None and adapter.accepts_images
+
+
 def run_task_command(agent: str, command: str, working_dir: str | None = None, env: dict | None = None,
-                     on_start: OnStart | None = None, session: SessionPlan | None = None) -> TaskResult:
+                     on_start: OnStart | None = None, session: SessionPlan | None = None,
+                     images: list[str] | None = None) -> TaskResult:
     adapter = get_adapter(agent)
     if adapter is None:
         return "", f"Unknown agent: {agent}", 1
-    return adapter.run(command, working_dir=working_dir, env=env, on_start=on_start, session=session)
+    return adapter.run(command, working_dir=working_dir, env=env, on_start=on_start, session=session, images=images)
 
 
 # ---------------------------------------------------------------------------
@@ -412,7 +443,7 @@ if shutil.which("claude"):
     ))
 
 if shutil.which("codex"):
-    register(CliAgent(
+    register(CodexAgent(
         "codex", "codex",
         _args_from_env("CODEX_ARGS", DEFAULT_CODEX_ARGS),
         timeout=_timeout_from_env("CODEX_TIMEOUT"),

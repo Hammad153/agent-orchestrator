@@ -30,6 +30,9 @@ ACTIONS = (
     "register_project",
     "list_agents",
     "list_projects",
+    "templates",         # list saved task templates
+    "schedules",         # list recurring schedules
+    "retry",             # retry failed tasks
     "help",
     "chat",              # greeting / thanks / something the orchestrator cannot do
     "clarify",           # the request is too unclear to act on
@@ -157,6 +160,9 @@ def build_system_prompt(snapshot: dict) -> str:
         "  `agent` if they named one (\"register this OpenCode session\" → agent opencode), `path` if given.",
         "- register_project: wants to add a project folder. `name` and `path` if given.",
         "- list_agents / list_projects / help: asks for those.",
+        "- templates: wants to see saved reusable task templates.",
+        "- schedules: wants to see recurring scheduled tasks (active or all).",
+        "- retry: wants to retry tasks that have failed. scope=failed for \"retry the failed tasks\".",
         "- chat: greeting, thanks, or a question the orchestrator cannot answer. Put a short friendly `reply`.",
         "- clarify: you cannot tell what they want. Put one short question in `reply`.",
         "",

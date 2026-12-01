@@ -27,6 +27,7 @@ from telegram.ext import (
     filters,
 )
 
+import attachments
 import bot_views as views
 import chat_store
 from agents import list_adapters
@@ -42,6 +43,9 @@ WATCH_INTERVAL_SECONDS = 2
 TYPING_INTERVAL_SECONDS = 4
 MAX_RATE_LIMIT_WAIT_SECONDS = 30
 TELEGRAM_TEXT_LIMIT = 4096
+# Telegram delivers an album as separate messages; this long after the last one, it is complete.
+ALBUM_SETTLE_SECONDS = 1.5
+TASK_COMMAND = "/task"
 
 logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -51,6 +55,8 @@ AGENTS = list_adapters()
 DEFAULT_AGENT = "shell"
 
 _chat_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+# Albums still arriving: (chat id, media group id) -> {"ids", "caption", "flush"}.
+_albums: dict[tuple[str, str], dict] = {}
 
 
 def build_conversation() -> Conversation:
@@ -249,6 +255,85 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _run(update, context, lambda: conversation.handle_callback(chat_id, data[2:]))
 
 
+# ------------------------------------------------------------------ images
+
+
+async def _store_image(bot, source) -> str:
+    """Download one Telegram photo or image file and store it. Returns its attachment id."""
+    if (getattr(source, "file_size", None) or 0) > attachments.MAX_IMAGE_BYTES:
+        raise attachments.AttachmentError(f"it is larger than {attachments.MAX_IMAGE_BYTES // (1024 * 1024)} MB")
+    remote = await bot.get_file(source.file_id)
+    data = bytes(await remote.download_as_bytearray())
+    stored = await asyncio.to_thread(attachments.save_image, data, getattr(source, "file_name", None))
+    return stored["id"]
+
+
+def _images_work(chat_id: str, attachment_ids: list[str], caption: str):
+    """What to do with images once they are all here: the caption is the request."""
+    command, _, rest = caption.partition(" ")
+    if command.split("@")[0] != TASK_COMMAND:
+        return lambda: conversation.handle_images(chat_id, attachment_ids, caption)
+    agent, text, session_id, working_dir = _parse_task(rest)
+    if not text:
+        return lambda: conversation.handle_images(chat_id, attachment_ids)
+
+    def explicit():
+        conversation.hold_images(chat_id, attachment_ids)
+        return conversation.queue_explicit(chat_id, agent, text, session_id, working_dir)
+
+    return explicit
+
+
+async def _images_ready(bot, chat_id: str, attachment_ids: list[str], caption: str) -> None:
+    replies = await _thinking(bot, chat_id, _images_work(chat_id, attachment_ids, caption.strip()))
+    await _send_all(bot, chat_id, replies)
+
+
+async def _flush_album(bot, chat_id: str, group: str) -> None:
+    """Hand a whole album over as one request, once no more of it is arriving."""
+    await asyncio.sleep(ALBUM_SETTLE_SECONDS)
+    async with _chat_locks[chat_id]:   # a late image is still being stored: it reschedules this
+        album = _albums.pop((chat_id, group), None)
+        if not album:
+            return
+        try:
+            await _images_ready(bot, chat_id, album["ids"], album["caption"])
+        except Exception:
+            logger.exception("Could not handle an album in chat %s", chat_id)
+            with contextlib.suppress(TelegramError):
+                await bot.send_message(chat_id, "Something went wrong on my side handling those images. Nothing was queued — please send them again.")
+
+
+@guarded
+async def on_images(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """A photo, or an image sent as a file — alone or as one item of an album."""
+    message = update.effective_message
+    if message is None:
+        return
+    chat_id = _chat_id(update)
+    source = message.photo[-1] if message.photo else message.document   # the last photo size is the largest
+    try:
+        attachment_id = await _store_image(context.bot, source)
+    except attachments.AttachmentError as error:
+        await _reply(update, f"I can’t use that image: {error}.")
+        return
+    except TelegramError:
+        logger.exception("Could not download an image from Telegram")
+        await _reply(update, "I couldn’t download that image from Telegram. Please send it again.")
+        return
+    caption = message.caption or ""
+    group = message.media_group_id
+    if not group:
+        await _images_ready(context.bot, chat_id, [attachment_id], caption)
+        return
+    album = _albums.setdefault((chat_id, str(group)), {"ids": [], "caption": "", "flush": None})
+    album["ids"].append(attachment_id)
+    album["caption"] = album["caption"] or caption     # only one item of an album carries the caption
+    if album["flush"] is not None:
+        album["flush"].cancel()
+    album["flush"] = asyncio.create_task(_flush_album(context.bot, chat_id, str(group)))
+
+
 # ---------------------------------------------------------------- commands
 
 
@@ -346,6 +431,8 @@ register_cmd = _intent_command(lambda args: Intent(
     name=args[0] if args else None,
     agent=args[1].lower() if len(args) > 1 and args[1].lower() in AGENTS else None,
 ))
+templates_cmd = _intent_command(lambda args: Intent("templates"))
+schedules_cmd = _intent_command(lambda args: Intent("schedules"))
 
 
 @guarded
@@ -489,12 +576,14 @@ def build_application() -> Application:
     commands = {
         "start": start, "help": help_cmd, "task": task_cmd, "sessions": sessions_cmd, "status": status_cmd,
         "processes": processes_cmd, "register": register_cmd, "check": check_cmd, "done": done_cmd,
-        "agents": agents_cmd, "projects": projects_cmd, "stop": stop_cmd,
+        "agents": agents_cmd, "projects": projects_cmd, "stop": stop_cmd, "templates": templates_cmd,
+        "schedules": schedules_cmd,
     }
     for name, handler in commands.items():
         application.add_handler(CommandHandler(name, handler))
     application.add_handler(CallbackQueryHandler(on_button))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.UpdateType.MESSAGE, on_text))
+    application.add_handler(MessageHandler((filters.PHOTO | filters.Document.IMAGE) & filters.UpdateType.MESSAGE, on_images))
     return application
 
 

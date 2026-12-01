@@ -38,14 +38,17 @@ export class ApiError extends Error {
   }
 }
 
-export async function api(path, { method = 'GET', body } = {}) {
+/** `body` is sent as JSON; `form` (a FormData) is sent as a file upload instead. */
+export async function api(path, { method = 'GET', body, form } = {}) {
   let res;
   try {
-    res = await fetch(path, {
-      method,
-      headers: body ? { 'Content-Type': 'application/json' } : undefined,
-      body: body ? JSON.stringify(body) : undefined,
-    });
+    res = await fetch(path, form
+      ? { method, headers: { 'X-Requested-With': 'orchestrator' }, body: form }
+      : {
+        method,
+        headers: body ? { 'Content-Type': 'application/json' } : undefined,
+        body: body ? JSON.stringify(body) : undefined,
+      });
   } catch {
     throw new ApiError('Can’t reach the orchestrator. Check that the dashboard is still running.', 0);
   }
@@ -173,6 +176,13 @@ export function elapsed(task) {
 }
 
 export const taskUrl = (id) => `/task/${id}`;
+export const attachmentUrl = (id) => `/api/attachments/${encodeURIComponent(id)}`;
+
+export function formatBytes(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 export const sessionUrl = (id) => `/sessions/${encodeURIComponent(id)}`;
 
 // ------------------------------------------------------------ feedback

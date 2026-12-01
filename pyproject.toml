@@ -22,7 +22,7 @@ ignore = [
 
 [tool.mypy]
 python_version = "3.12"
-files = ["agents.py", "app.py", "bot.py", "bot_views.py", "chat_store.py", "conversation.py", "dashboard.py",
+files = ["agents.py", "app.py", "attachments.py", "bot.py", "bot_views.py", "chat_store.py", "conversation.py", "dashboard.py",
          "db.py", "intents.py", "service.py", "task_watcher.py", "worker.py", "scripts"]
 check_untyped_defs = true
 warn_unused_ignores = true

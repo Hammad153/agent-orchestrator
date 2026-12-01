@@ -39,8 +39,11 @@
       {% set nav = [
         ('overview', '/', 'Overview', 'i-overview', ['overview']),
         ('tasks', '/tasks', 'Tasks', 'i-tasks', ['tasks', 'task']),
+        ('templates', '/templates', 'Templates', 'i-terminal', ['templates']),
+        ('schedules', '/schedules', 'Schedules', 'i-clock', ['schedules']),
         ('sessions', '/sessions', 'Sessions', 'i-sessions', ['sessions', 'session']),
         ('agents', '/agents', 'Agents', 'i-agents', ['agents']),
+        ('audit', '/audit', 'Audit log', 'i-terminal', ['audit']),
       ] %}
       {% for key, href, label, icon, pages in nav %}
       <a class="nav-item" href="{{ href }}" data-nav="{{ key }}" {% if page in pages %}aria-current="page"{% endif %}>
@@ -98,6 +101,12 @@
   </a>
   <a class="tab" href="/tasks" {% if page in ['tasks', 'task'] %}aria-current="page"{% endif %}>
     <svg class="icon" aria-hidden="true"><use href="#i-tasks"/></svg><span>Tasks</span>
+  </a>
+  <a class="tab" href="/templates" {% if page == 'templates' %}aria-current="page"{% endif %}>
+    <svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg><span>Templates</span>
+  </a>
+  <a class="tab" href="/schedules" {% if page == 'schedules' %}aria-current="page"{% endif %}>
+    <svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg><span>Schedules</span>
   </a>
   <button class="tab tab-new" type="button" data-new-task aria-label="New task">
     <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>

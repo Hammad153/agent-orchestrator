@@ -1,7 +1,7 @@
 // Task detail: what was asked, what happened, and where it sits in a chain.
 
 import {
-  api, boot, copyText, createRenderer, elapsed, flashToast, formatClock, formatDuration, h, icon, isActive, parseTs,
+  api, attachmentUrl, boot, copyText, createRenderer, elapsed, flashToast, formatBytes, formatClock, formatDuration, h, icon, isActive, parseTs,
   sessionUrl, stateLabel, taskResult, taskState, taskTitle, taskUrl,
 } from '../lib.js';
 import { onTick } from '../shell.js';
@@ -88,6 +88,19 @@ function codeBlock({ label, text, tone, collapsible = false }) {
     moreButton);
 }
 
+/** The images that went to the agent with the prompt. Each opens full size. */
+function imagesBlock(attachments) {
+  return h('section', { class: 'block' },
+    h('div', { class: 'block-head' },
+      h('h2', { class: 'section-title' }, 'Images'),
+      h('span', { class: 'section-count' }, `${attachments.length} attached`)),
+    h('ul', { class: 'thumbs' }, attachments.map((a) =>
+      h('li', {},
+        h('a', { class: 'thumb', href: attachmentUrl(a.id), target: '_blank', rel: 'noopener', title: `${a.name} · ${formatBytes(a.size)}` },
+          h('img', { src: attachmentUrl(a.id), alt: a.name, loading: 'lazy', decoding: 'async' }),
+          h('span', { class: 'thumb-name' }, a.name))))));
+}
+
 function stateBanner(task, state, workerRunning) {
   if (state === 'running') {
     return h('div', { class: 'progress-banner', dataset: { state } },
@@ -168,7 +181,7 @@ async function removeTask(task, followUps) {
   location.assign(task.session_id && !lastInSession ? sessionUrl(task.session_id) : '/tasks');
 }
 
-const render = createRenderer(({ task, children, ancestors, workerRunning }) => {
+const render = createRenderer(({ task, children, ancestors, attachments, workerRunning }) => {
   const state = taskState(task);
   const result = taskResult(task);
   const showError = task.error && state !== 'cancelled';
@@ -181,7 +194,7 @@ const render = createRenderer(({ task, children, ancestors, workerRunning }) => 
     h('h2', { class: 'task-title' }, taskTitle(task)),
     h('div', { class: 'task-actions' },
       h('button', { class: 'btn btn-primary', type: 'button', onclick: () => followUp(task) }, icon('follow'), 'Follow up'),
-      h('button', { class: 'btn', type: 'button', onclick: () => runAgain(task, parseEnv(task)) }, icon('rerun'), 'Run again'),
+      h('button', { class: 'btn', type: 'button', onclick: () => runAgain(task, parseEnv(task), attachments) }, icon('rerun'), 'Run again'),
       state !== 'completed' && h('button', { class: 'btn', type: 'button', onclick: () => markDone(task) }, icon('check'), 'Mark done'),
       isActive(task) && h('button', { class: 'btn btn-danger', type: 'button', onclick: () => cancelTask(task) }, icon('stop'), 'Cancel'),
       state !== 'running' && h('button', { class: 'btn btn-danger task-delete', type: 'button', onclick: () => removeTask(task, children.length) }, icon('trash'), 'Delete')));
@@ -194,7 +207,8 @@ const render = createRenderer(({ task, children, ancestors, workerRunning }) => 
       h('p', {}, state === 'cancelled' ? 'Cancelled before a result was recorded.' : 'The agent finished without producing any output.')),
     state === 'registered' && h('div', { class: 'notice' }, icon('sessions'),
       h('p', {}, 'This is a placeholder created by /register in Telegram so an existing session can be tracked. It has no result of its own.')),
-    codeBlock({ label: task.agent === 'shell' ? 'Command' : 'Prompt', text: task.command, collapsible: true }));
+    codeBlock({ label: task.agent === 'shell' ? 'Command' : 'Prompt', text: task.command, collapsible: true }),
+    attachments.length > 0 && imagesBlock(attachments));
 
   view.replaceChildren(head, h('div', { class: 'task-grid' },
     main,
@@ -211,9 +225,9 @@ onTick(mountView({
   what: `task #${boot.task_id}`,
   skeleton: h('div', { class: 'section' }, skeletonList(4)),
   load: async (status) => {
-    const { task, children } = await api(`/api/task/${boot.task_id}`);
+    const { task, children, attachments = [] } = await api(`/api/task/${boot.task_id}`);
     const ancestors = await loadAncestors(task);
-    latest = { task, children, ancestors, workerRunning: status.worker_running };
+    latest = { task, children, ancestors, attachments, workerRunning: status.worker_running };
     return latest;
   },
   render,
