@@ -1,8 +1,8 @@
 // Audit log: who did what and when, for the most recent operations.
 
-import { api, boot, createRenderer, h, icon, mountView, parseTs, relativeTime } from '../lib.js';
+import { api, createRenderer, h, parseTs, relativeTime } from '../lib.js';
 import { onTick } from '../shell.js';
-import { emptyState, section, skeletonList } from '../components.js';
+import { emptyState, mountView, section, skeletonList } from '../components.js';
 
 const view = document.getElementById('view');
 let latest = null;

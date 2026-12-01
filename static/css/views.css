@@ -239,3 +239,19 @@ a.rail-link:hover { color: var(--text); }
 
 .row .bulk-select { margin: 0 8px 0 0; width: 16px; height: 16px; }
 .row.bulk-selected { background: var(--state-soft); }
+
+/* ------------------------------------------- templates, schedules, audit */
+/* These rows have no status signal: id, main, meta. */
+.view-templates .row, .view-schedules .row, .view-audit .row { grid-template-columns: 44px minmax(0, 1fr) auto; }
+.view-templates .toolbar, .view-schedules .toolbar { display: flex; justify-content: flex-end; }
+@media (hover: none) and (min-width: 861px) {
+  .view-templates .row-actions, .view-schedules .row-actions { grid-column: 4; }
+}
+@media (max-width: 860px) {
+  .view-templates .row, .view-schedules .row, .view-audit .row { grid-template-columns: minmax(0, 1fr) auto; }
+  .view-templates .row-meta, .view-schedules .row-meta, .view-audit .row-meta { grid-column: 1 / -1; flex-wrap: wrap; }
+  /* No detail page to act from, so the actions stay reachable on touch. */
+  .view-templates .row-actions, .view-schedules .row-actions {
+    display: flex; position: static; transform: none; opacity: 1; pointer-events: auto; grid-row: 1; grid-column: 2;
+  }
+}

@@ -1,9 +1,8 @@
 // Recurring schedules: cron-driven tasks that enter the normal queue.
 
-import { api, boot, createRenderer, confirmDialog, h, icon, mountView, toast } from '../lib.js';
-import { onTick } from '../shell.js';
-import { emptyState, section, skeletonList } from '../components.js';
-import { openComposer } from '../composer.js';
+import { api, createRenderer, confirmDialog, h, icon, parseTs, toast } from '../lib.js';
+import { onTick, refresh } from '../shell.js';
+import { emptyState, mountView, section, skeletonList } from '../components.js';
 
 const view = document.getElementById('view');
 let latest = null;
@@ -16,24 +15,24 @@ const CRON_EXAMPLES = [
 ];
 
 function nextRunLabel(value) {
-  if (!value) return '—';
-  return new Date(`${value}Z`).toLocaleString();
+  const date = parseTs(value);
+  return date ? date.toLocaleString() : '—';
 }
 
 function rowActions(s) {
   const enabled = s.enabled;
   return [
     h('button', { class: 'icon-btn', type: 'button', title: 'Run now', 'aria-label': `Run schedule ${s.name}`,
-      onclick: () => runSchedule(s) }, icon('rerun'), 'Run'),
+      onclick: () => runSchedule(s) }, icon('rerun')),
     enabled
       ? h('button', { class: 'icon-btn', type: 'button', title: 'Disable schedule', 'aria-label': `Disable schedule ${s.name}`,
-          onclick: () => toggleSchedule(s, false) }, icon('stop'), 'Disable')
+          onclick: () => toggleSchedule(s, false) }, icon('stop'))
       : h('button', { class: 'icon-btn', type: 'button', title: 'Enable schedule', 'aria-label': `Enable schedule ${s.name}`,
-          onclick: () => toggleSchedule(s, true) }, icon('play'), 'Enable'),
+          onclick: () => toggleSchedule(s, true) }, icon('play')),
     h('button', { class: 'icon-btn', type: 'button', title: 'Edit schedule', 'aria-label': `Edit schedule ${s.name}`,
-      onclick: () => editSchedule(s) }, icon('edit'), 'Edit'),
+      onclick: () => editSchedule(s) }, icon('edit')),
     h('button', { class: 'icon-btn icon-btn-danger', type: 'button', title: 'Delete schedule', 'aria-label': `Delete schedule ${s.name}`,
-      onclick: () => deleteSchedule(s) }, icon('trash'), 'Delete'),
+      onclick: () => deleteSchedule(s) }, icon('trash')),
   ];
 }
 
@@ -41,7 +40,7 @@ async function runSchedule(s) {
   try {
     const data = await api(`/api/schedules/${s.id}/run`, { method: 'POST' });
     toast(`Schedule “${s.name}” → task #${data.task_id} queued`);
-    apply();
+    refresh();
   } catch (error) {
     toast(error.message, { tone: 'error' });
   }
@@ -51,7 +50,7 @@ async function toggleSchedule(s, enabled) {
   try {
     await api(`/api/schedules/${s.id}`, { method: 'PATCH', body: { enabled } });
     toast(`Schedule “${s.name}” ${enabled ? 'enabled' : 'disabled'}`);
-    apply();
+    refresh();
   } catch (error) {
     toast(error.message, { tone: 'error' });
   }
@@ -67,7 +66,7 @@ async function deleteSchedule(s) {
   try {
     await api(`/api/schedules/${s.id}`, { method: 'DELETE' });
     toast(`Schedule “${s.name}” deleted`);
-    apply();
+    refresh();
   } catch (error) {
     toast(error.message, { tone: 'error' });
   }
@@ -85,7 +84,7 @@ async function editSchedule(s) {
     if (Object.keys(fields).length === 0) return;
     await api(`/api/schedules/${s.id}`, { method: 'PATCH', body: fields });
     toast(`Schedule “${s.name}” updated`);
-    apply();
+    refresh();
   } catch (error) {
     toast(error.message, { tone: 'error' });
   }
@@ -108,7 +107,7 @@ async function createSchedule() {
       },
     });
     toast(`Schedule “${name.trim()}” created`);
-    apply();
+    refresh();
   } catch (error) {
     toast(error.message, { tone: 'error' });
   }

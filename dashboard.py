@@ -540,7 +540,6 @@ def api_create_template():
     except Exception as exc:  # pragma: no cover - defensive
         logger.exception("template creation failed")
         return jsonify({"ok": False, "error": f"could not create template: {exc}"}), 400
-    db.audit_log("template_created", "task_template", template_id, None, {"name": name, "agent": agent})
     return jsonify({"ok": True, "template_id": template_id}), 201
 
 
@@ -606,7 +605,6 @@ def api_execute_template(template_id):
         return jsonify({"ok": False, "error": str(exc)}), 404
     except db.UnknownAttachmentError:
         return jsonify({"ok": False, "error": "An attached image is no longer available. Attach it again."}), 400
-    db.audit_log("template_executed", "task_template", template_id, None, {"task_id": task_id})
     return jsonify({"ok": True, "task_id": task_id})
 
 
@@ -774,8 +772,6 @@ def api_set_task_dependency(task_id):
         return jsonify({"ok": False, "error": "invalid dependency condition"}), 400
     if not set_task_dependency(task_id, depends_on, condition):
         return jsonify({"ok": False, "error": "cannot set dependency (self-reference, cycle, or missing task)"}), 409
-    db.audit_log("task_dependency_changed", "task", task_id, None,
-                 {"depends_on_task_id": depends_on, "dependency_condition": condition})
     return jsonify({"ok": True})
 
 

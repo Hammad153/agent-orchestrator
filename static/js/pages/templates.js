@@ -1,46 +1,46 @@
 // Task templates: reusable tasks you can run (and edit) from the dashboard.
 
-import { api, boot, createRenderer, confirmDialog, h, icon, mountView, toast, taskState } from '../lib.js';
-import { onTick } from '../shell.js';
-import { emptyState, section, skeletonList } from '../components.js';
+import { api, createRenderer, confirmDialog, h, icon, taskUrl, toast } from '../lib.js';
+import { onTick, refresh } from '../shell.js';
+import { emptyState, mountView, priorityChip, section, skeletonList } from '../components.js';
 import { openComposer } from '../composer.js';
 
 const view = document.getElementById('view');
 let latest = null;
 
-const PRIORITY_LABEL = { high: 'High', normal: 'Normal', low: 'Low' };
-const PRIORITY_ICON = { high: 'i-flame', normal: 'i-dot', low: 'i-slow' };
-
-function parseEnv(text) {
-  if (!text) return {};
-  try {
-    const env = JSON.parse(text);
-    return env && typeof env === 'object' ? env : {};
-  } catch {
-    return {};
-  }
-}
+/** The API lists env var names only; values are masked and stay on the server. */
+const envNames = (t) => Object.keys(t.env_vars && typeof t.env_vars === 'object' ? t.env_vars : {});
 
 function rowActions(t) {
   return [
     h('button', { class: 'icon-btn', type: 'button', title: 'Run template', 'aria-label': `Run template ${t.name}`,
-      onclick: () => runTemplate(t) }, icon('rerun'), 'Run'),
+      onclick: () => runTemplate(t) }, icon('rerun')),
     h('button', { class: 'icon-btn', type: 'button', title: 'Edit template', 'aria-label': `Edit template ${t.name}`,
-      onclick: () => editTemplate(t) }, icon('edit'), 'Edit'),
+      onclick: () => editTemplate(t) }, icon('edit')),
     h('button', { class: 'icon-btn icon-btn-danger', type: 'button', title: 'Delete template', 'aria-label': `Delete template ${t.name}`,
-      onclick: () => deleteTemplate(t) }, icon('trash'), 'Delete'),
+      onclick: () => deleteTemplate(t) }, icon('trash')),
   ];
 }
 
 async function runTemplate(t) {
-  const env = parseEnv(t.env_vars);
+  if (envNames(t).length > 0) {
+    // Env values never reach the browser, so the server queues this one as saved.
+    try {
+      const data = await api(`/api/templates/${t.id}/execute`, { method: 'POST', body: {} });
+      toast(`Template “${t.name}” → task #${data.task_id} queued`,
+        { action: { label: 'View', href: taskUrl(data.task_id) } });
+      refresh();
+    } catch (error) {
+      toast(error.message, { tone: 'error' });
+    }
+    return;
+  }
   openComposer({
     title: `Run template “${t.name}”`,
     command: t.command,
     agent: t.agent,
     session_id: t.session_id,
     working_dir: t.working_dir,
-    env,
     priority: t.priority,
   });
 }
@@ -55,7 +55,7 @@ async function deleteTemplate(t) {
   try {
     await api(`/api/templates/${t.id}`, { method: 'DELETE' });
     toast(`Template “${t.name}” deleted`);
-    apply();
+    refresh();
   } catch (error) {
     toast(error.message, { tone: 'error' });
   }
@@ -73,7 +73,7 @@ async function editTemplate(t) {
     if (Object.keys(fields).length === 0) return;
     await api(`/api/templates/${t.id}`, { method: 'PATCH', body: fields });
     toast(`Template “${t.name}” updated`);
-    apply();
+    refresh();
   } catch (error) {
     toast(error.message, { tone: 'error' });
   }
@@ -91,7 +91,7 @@ async function createTemplate() {
       method: 'POST', body: { name: name.trim(), command: command.trim(), agent: agent.trim() || 'shell' },
     });
     toast(`Template “${name.trim()}” created`);
-    apply();
+    refresh();
   } catch (error) {
     toast(error.message, { tone: 'error' });
   }
@@ -113,8 +113,7 @@ const render = createRenderer(({ templates }) => {
     return;
   }
   const rows = templates.map((t) => {
-    const env = parseEnv(t.env_vars);
-    const hasEnv = Object.keys(env).length > 0;
+    const envCount = envNames(t).length;
     const meta = [
       h('span', { class: 'chip chip-agent' }, t.agent),
     ];
@@ -123,12 +122,9 @@ const render = createRenderer(({ templates }) => {
       const short = parts.length > 2 ? `…/${parts.slice(-2).join('/')}` : t.working_dir;
       meta.push(h('span', { class: 'chip', title: t.working_dir }, icon('folder'), h('span', {}, short)));
     }
-    if (hasEnv) meta.push(h('span', { class: 'chip', title: 'Environment variables set (values hidden)' }, icon('image'), h('span', {}, `${Object.keys(env).length} env`)));
-    if (t.priority !== 'normal') {
-      meta.push(h('span', { class: `chip chip-priority chip-priority-${t.priority}`, title: `Priority: ${PRIORITY_LABEL[t.priority]}` },
-        icon(PRIORITY_ICON[t.priority]), PRIORITY_LABEL[t.priority]));
-    }
-    return h('div', { class: 'row', dataset: { state: taskState(t) } },
+    if (envCount) meta.push(h('span', { class: 'chip', title: 'Environment variables set (values hidden)' }, `${envCount} env`));
+    meta.push(priorityChip(t));
+    return h('div', { class: 'row' },
       h('span', { class: 'row-id' }, `#${t.id}`),
       h('div', { class: 'row-main' },
         h('h3', { class: 'row-title' }, t.name),

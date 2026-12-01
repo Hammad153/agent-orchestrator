@@ -19,7 +19,7 @@ export const sessionChip = (sessionId) =>
     icon('sessions'), h('span', {}, sessionId));
 
 const PRIORITY_LABEL = { high: 'High', normal: 'Normal', low: 'Low' };
-const PRIORITY_ICON = { high: 'i-flame', normal: 'i-dot', low: 'i-slow' };
+const PRIORITY_ICON = { high: 'flame', normal: 'dot', low: 'slow' };
 
 export const priorityLabel = (task) => PRIORITY_LABEL[task.priority] || 'Normal';
 

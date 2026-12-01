@@ -419,21 +419,22 @@ select.input { padding-right: 26px; appearance: none;
 
   .tabbar {
     position: fixed; left: 0; right: 0; bottom: 0; z-index: 30;
-    display: grid; grid-template-columns: 1fr 1fr 64px 1fr 1fr; align-items: center;
+    display: flex; align-items: center; gap: 8px; overflow-x: auto; scrollbar-width: none;
     padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
     background: color-mix(in srgb, var(--surface) 92%, transparent);
     backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
     border-top: 1px solid var(--line);
   }
+  .tabbar::-webkit-scrollbar { display: none; }
   .tab {
-    display: grid; justify-items: center; gap: 3px; padding: 6px 0; min-height: 46px;
+    flex: 1; min-width: 0; display: grid; justify-items: center; gap: 3px; padding: 6px 0; min-height: 46px;
     background: none; border: 0; border-radius: var(--radius-sm);
     color: var(--faint); font-size: var(--text-2xs); font-weight: 500;
   }
   .tab .icon { width: 19px; height: 19px; }
   .tab[aria-current="page"] { color: var(--accent); }
   .tab-new {
-    justify-self: center; align-content: center; width: 46px; height: 46px; min-height: 0; padding: 0;
+    flex: 0 0 46px; justify-self: center; align-content: center; width: 46px; height: 46px; min-height: 0; padding: 0;
     background: var(--accent); color: var(--on-accent); border-radius: 50%;
   }
   .toasts { left: 16px; right: 16px; bottom: calc(76px + env(safe-area-inset-bottom)); justify-items: stretch; }
