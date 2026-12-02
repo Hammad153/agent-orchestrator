@@ -83,10 +83,14 @@ Your `.env` should look like:
 
 ```
 TELEGRAM_BOT_TOKEN=123456789:ABCdefGHIjklMNOpqrsTUVwxyz
-DASHBOARD_PASSWORD=your-strong-password-here
+DASHBOARD_USERNAME=admin
+DASHBOARD_PASSWORD_HASH=your-scrypt-hash
+FLASK_SECRET_KEY=your-long-random-secret
 ```
 
-> ⚠️ **Never share your `.env` file.** It contains your bot token and dashboard password.
+After installing dependencies, generate a password hash with `make generate-password` (it will prompt you for the password) and put its output in `DASHBOARD_PASSWORD_HASH` in your `.env`. Set `FLASK_SECRET_KEY` to a persistent random value (for example, `python3 -c 'import secrets; print(secrets.token_hex(32))'`). Existing installs can temporarily keep `DASHBOARD_PASSWORD`; the app hashes it at startup, and you can remove it after provisioning the hash. The configured username must match exactly (apart from surrounding whitespace). Set `DASHBOARD_COOKIE_SECURE=true` when TLS terminates before Flask; direct HTTPS requests are detected automatically.
+
+> ⚠️ **Never share your `.env` file.** It contains your bot token and authentication secrets.
 
 ### Install Python dependencies
 
@@ -201,7 +205,7 @@ You should see:
  * Running on http://0.0.0.0:5000
 ```
 
-Open `http://<your-tailscale-ip>:5000` on your phone's browser. Log in with username (anything) and the `DASHBOARD_PASSWORD` from `.env`.
+Open `http://<your-tailscale-ip>:5000` on your phone's browser. Sign in with `DASHBOARD_USERNAME` and the password used to generate `DASHBOARD_PASSWORD_HASH`.
 
 ---
 
@@ -520,7 +524,7 @@ Now you can assign new tasks to it:
 
 ## Web dashboard
 
-Open `http://<ip>:5000` and sign in (any username, `DASHBOARD_PASSWORD` as the password). It works on desktop and phone, in dark or light theme, and refreshes itself — every 2.5s while something is queued or running, every 8s when idle.
+Open `http://<ip>:5000` and sign in with the configured `DASHBOARD_USERNAME` and password. It works on desktop and phone, in dark or light theme, and refreshes itself — every 2.5s while something is queued or running, every 8s when idle.
 
 | Page | What it's for |
 |------|---------------|
@@ -650,7 +654,7 @@ sudo systemctl enable --now agent-orchestrator-bot
 
 ## Security checklist
 
-- [ ] `.env` contains a strong `DASHBOARD_PASSWORD` (not the default)
+- [ ] `.env` contains a strong password hash in `DASHBOARD_PASSWORD_HASH` and a persistent random `FLASK_SECRET_KEY`
 - [ ] `.env` is **not** committed to git (add it to `.gitignore`)
 - [ ] Tailscale is used for remote access (no open ports on your router)
 - [ ] `worker.py` is **not** run as root
@@ -676,7 +680,7 @@ attachments/
 | Problem | Fix |
 |---------|-----|
 | Bot doesn't respond | Make sure you sent `/start` to **your bot** (not BotFather) |
-| Dashboard asks for password | Enter username (anything) and `DASHBOARD_PASSWORD` from `.env` |
+| Dashboard asks for password | Sign in with `DASHBOARD_USERNAME` and the password used to create `DASHBOARD_PASSWORD_HASH` |
 | Task fails with "command not found" | Install the CLI for that agent (see Step 3) |
 | "Worker offline" in dashboard | The dashboard runs its own background worker; if it shows offline, restart `./run_dashboard.sh` |
 | Can't reach dashboard from phone | Use Tailscale IP (`tailscale ip -4`), not `localhost` |
@@ -724,7 +728,7 @@ This is a self-hosted tool. You run it on your own machine. If you encounter iss
 
 1. Check the terminal output of `worker.py` and `bot.py` for errors
 2. Verify the CLI binaries are installed (`which claude`, `which codex`, etc.)
-3. Make sure `.env` has the correct `TELEGRAM_BOT_TOKEN` and `DASHBOARD_PASSWORD`
+3. Make sure `.env` has the correct `TELEGRAM_BOT_TOKEN`, `DASHBOARD_USERNAME`, and `DASHBOARD_PASSWORD_HASH`
 
 ## Reliability, scheduling & new capabilities
 

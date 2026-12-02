@@ -6,12 +6,12 @@ The background worker is disabled and the database is a throwaway file, so no
 queued command is ever executed by these tests.
 """
 
-import base64
 import os
 import tempfile
 import unittest
 
 from support import TMP_DIR as _TMP_DIR
+from werkzeug.security import generate_password_hash
 
 import app as background  # noqa: E402
 import db  # noqa: E402
@@ -21,7 +21,8 @@ background.start_background_worker = lambda: None  # never run queued commands
 import dashboard  # noqa: E402
 
 PASSWORD = "test-password"
-AUTH = {"Authorization": "Basic " + base64.b64encode(f"user:{PASSWORD}".encode()).decode()}
+PASSWORD_HASH = generate_password_hash(PASSWORD, method="scrypt")
+AUTH = {}
 
 
 class DashboardTestCase(unittest.TestCase):
@@ -31,7 +32,16 @@ class DashboardTestCase(unittest.TestCase):
         db.DB_PATH = self.db_path
         db.init_db()
         dashboard.DASHBOARD_PASSWORD = PASSWORD
+        dashboard.DASHBOARD_USERNAME = "admin"
+        dashboard._CONFIGURED_PASSWORD_HASH = PASSWORD_HASH
+        dashboard._LOGIN_ATTEMPTS.clear()
         self.client = dashboard.app.test_client()
+        response = self.client.get("/login")
+        import re
+        token = re.search(rb'name="csrf_token" value="([^"]+)', response.data).group(1).decode()
+        self.client.post("/login", data={"username": "admin", "password": PASSWORD, "csrf_token": token})
+        AUTH.clear()
+        AUTH.update({"X-CSRF-Token": self.client.get("/").data.decode().split('name="csrf-token" content="')[1].split('"')[0]})
 
     def tearDown(self):
         os.remove(self.db_path)
@@ -45,13 +55,69 @@ class DashboardTestCase(unittest.TestCase):
 
 class AuthTests(DashboardTestCase):
     def test_pages_and_api_require_the_dashboard_password(self):
+        self.client.delete_cookie("session")
         for path in ("/", "/tasks", "/sessions", "/agents", "/api/status", "/api/tasks"):
             with self.subTest(path=path):
-                self.assertEqual(self.client.get(path).status_code, 401)
+                response = self.client.get(path)
+                self.assertEqual(response.status_code, 401 if path.startswith("/api/") else 302)
+        self.assertEqual(self.client.get("/sessions").headers["Location"].split("?")[0], "/login")
 
     def test_wrong_password_is_rejected(self):
-        bad = {"Authorization": "Basic " + base64.b64encode(b"user:nope").decode()}
-        self.assertEqual(self.client.get("/api/status", headers=bad).status_code, 401)
+        self.client.delete_cookie("session")
+        from re import search
+        page = self.client.get("/login").data
+        token = search(rb'name="csrf_token" value="([^"]+)', page).group(1).decode()
+        for username, password in (("other", PASSWORD), ("admin", "wrong"), ("", PASSWORD), ("admin", "")):
+            response = self.client.post("/login", data={"username": username, "password": password, "csrf_token": token})
+            self.assertIn(b"Username or password is incorrect", response.data)
+        self.assertEqual(self.client.get("/api/status").status_code, 401)
+
+    def test_successful_login_sets_secure_session_and_logout_clears_it(self):
+        self.client.delete_cookie("session")
+        response = self.client.get("/login?next=/sessions")
+        import re
+        token = re.search(rb'name="csrf_token" value="([^"]+)', response.data).group(1).decode()
+        logged_in = self.client.post("/login", data={"username": "admin", "password": PASSWORD, "csrf_token": token, "next": "/sessions"}, base_url="https://localhost")
+        self.assertEqual(logged_in.headers["Location"], "/sessions")
+        self.assertEqual(self.client.get("/api/status").status_code, 200)
+        cookie = logged_in.headers.get("Set-Cookie", "")
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("SameSite=Lax", cookie)
+        self.assertIn("Secure", cookie)
+        old_cookie = self.client.get_cookie("session").value
+        page = self.client.get("/").data.decode()
+        csrf = page.split('name="csrf-token" content="')[1].split('"')[0]
+        self.client.post("/logout", data={"csrf_token": csrf})
+        self.assertEqual(self.client.get("/api/status").status_code, 401)
+        self.client.set_cookie("session", old_cookie)
+        self.assertEqual(self.client.get("/api/status").status_code, 401)
+
+    def test_state_changing_api_requires_csrf(self):
+        response = self.client.post("/api/task", json={"command": "should not be queued"})
+        self.assertEqual(response.status_code, 400)
+
+    def test_expired_server_session_is_rejected(self):
+        session_id = self.client.get_cookie("session")
+        self.assertIsNotNone(session_id)
+        data = dashboard.app.session_interface.get_signing_serializer(dashboard.app).loads(session_id.value)
+        with db.transaction() as conn:
+            conn.execute("UPDATE dashboard_auth_sessions SET expires_at = 0 WHERE session_id = ?", (data["auth_session_id"],))
+        self.assertEqual(self.client.get("/api/status").status_code, 401)
+
+    def test_login_rate_limit_is_generic(self):
+        self.client.delete_cookie("session")
+        dashboard._LOGIN_ATTEMPTS.clear()
+        import re
+        token = re.search(rb'name="csrf_token" value="([^"]+)', self.client.get("/login").data).group(1).decode()
+        for _ in range(dashboard._LOGIN_MAX_ATTEMPTS):
+            response = self.client.post("/login", data={"username": "admin", "password": "wrong", "csrf_token": token})
+            self.assertIn(b"Username or password is incorrect", response.data)
+        response = self.client.post("/login", data={"username": "admin", "password": PASSWORD, "csrf_token": token})
+        self.assertIn(b"Too many sign-in attempts", response.data)
+
+    def test_external_redirect_is_rejected(self):
+        with dashboard.app.test_request_context():
+            self.assertEqual(dashboard._safe_next("https://attacker.invalid/"), "/")
 
 
 class PageTests(DashboardTestCase):
@@ -71,10 +137,11 @@ class PageTests(DashboardTestCase):
                 self.assertIn(b"Nothing lives at this address", response.data)
 
     def test_unknown_paths_reveal_nothing_without_the_password(self):
-        for path in ("/nope", "/api/nope"):
+        self.client.delete_cookie("session")
+        for path, expected in (("/nope", 302), ("/api/nope", 401)):
             with self.subTest(path=path):
                 response = self.client.get(path)
-                self.assertEqual(response.status_code, 401)
+                self.assertEqual(response.status_code, expected)
                 self.assertNotIn(b"invocation", response.data)
 
     def test_unknown_api_route_returns_json_404(self):
@@ -250,6 +317,7 @@ class DeleteSessionTests(DashboardTestCase):
     def test_delete_unknown_session_is_a_404_and_requires_auth(self):
         self.assertEqual(self.delete("missing").status_code, 404)
         db.add_task("a1", session_id="alpha")
+        self.client.delete_cookie("session")
         self.assertEqual(self.client.delete("/api/sessions/alpha").status_code, 401)
         self.assertEqual(len(db.get_tasks(50, session_id="alpha")), 1)
 
@@ -298,6 +366,7 @@ class DeleteTaskTests(DashboardTestCase):
         self.assertEqual(self.delete(999).status_code, 404)
         self.assertEqual(self.delete(999).get_json()["error"], "task not found")
         task_id = db.add_task("x")
+        self.client.delete_cookie("session")
         self.assertEqual(self.delete(task_id, headers={}).status_code, 401)
         self.assertIsNotNone(db.get_task_by_id(task_id))
 

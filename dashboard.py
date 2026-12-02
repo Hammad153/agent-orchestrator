@@ -9,12 +9,18 @@ from __future__ import annotations
 import functools
 import json
 import os
+import secrets
 import shlex
 import shutil
+import time
+from collections import defaultdict, deque
+from datetime import timedelta
+from urllib.parse import urlsplit
 
 import db
 import logging_config
-from flask import Flask, abort, jsonify, render_template, request, send_file
+from flask import Flask, abort, jsonify, redirect, render_template, request, send_file, session, url_for
+from werkzeug.security import check_password_hash, generate_password_hash
 
 import agents as agent_registry
 import app as background
@@ -69,7 +75,6 @@ init_db()
 background.start_background_worker()
 
 app = Flask(__name__)
-app.secret_key = os.getenv("FLASK_SECRET_KEY", "dev-secret-change-me")
 # One upload carries at most a task's worth of images; anything bigger is refused unread.
 app.config["MAX_CONTENT_LENGTH"] = attachments.MAX_IMAGES_PER_TASK * attachments.MAX_IMAGE_BYTES + 1024 * 1024
 
@@ -85,27 +90,110 @@ def load_env():
                     continue
                 if "=" in line:
                     key, value = line.split("=", 1)
-                    os.environ.setdefault(key.strip(), value.strip())
+                    value = value.strip()
+                    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                        value = value[1:-1]
+                    os.environ.setdefault(key.strip(), value)
 
 
 load_env()
 
+app.secret_key = os.getenv("FLASK_SECRET_KEY") or secrets.token_hex(32)
+app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax",
+                  PERMANENT_SESSION_LIFETIME=timedelta(hours=12))
+app.config["SESSION_COOKIE_SECURE"] = os.getenv("DASHBOARD_COOKIE_SECURE", "").lower() in ("1", "true", "yes")
+DASHBOARD_USERNAME = os.getenv("DASHBOARD_USERNAME", "admin").strip()
 DASHBOARD_PASSWORD = os.getenv("DASHBOARD_PASSWORD")
-if not DASHBOARD_PASSWORD:
-    print("WARNING: DASHBOARD_PASSWORD not set. Dashboard is unprotected!")
+_CONFIGURED_PASSWORD_HASH = os.getenv("DASHBOARD_PASSWORD_HASH") or (
+    generate_password_hash(DASHBOARD_PASSWORD, method="scrypt") if DASHBOARD_PASSWORD else None
+)
+_DUMMY_PASSWORD_HASH = generate_password_hash(secrets.token_urlsafe(32), method="scrypt")
+_LOGIN_ATTEMPTS: defaultdict[str, deque[float]] = defaultdict(deque)
+_LOGIN_WINDOW_SECONDS = 900
+_LOGIN_MAX_ATTEMPTS = 10
 
 
 def _is_authorized() -> bool:
-    auth = request.authorization
-    return auth is not None and auth.password == DASHBOARD_PASSWORD
+    session_id = session.get("auth_session_id")
+    return bool(session.get("authenticated") is True and session_id and db.dashboard_auth_session_is_valid(session_id))
 
 
 def _unauthorized():
-    return (
-        "Unauthorized",
-        401,
-        {"WWW-Authenticate": 'Basic realm="Agent Orchestrator"'},
-    )
+    if request.path.startswith("/api/"):
+        return jsonify({"ok": False, "error": "authentication required"}), 401
+    return redirect(url_for("login", next=request.full_path if request.query_string else request.path))
+
+
+def _safe_next(value: str | None) -> str:
+    if not value:
+        return url_for("index")
+    parsed = urlsplit(value)
+    if parsed.scheme or parsed.netloc or "\\" in value or not value.startswith("/") or value.startswith("//"):
+        return url_for("index")
+    return value
+
+
+def _login_limited() -> bool:
+    now = time.monotonic()
+    attempts = _LOGIN_ATTEMPTS[request.remote_addr or "unknown"]
+    while attempts and attempts[0] <= now - _LOGIN_WINDOW_SECONDS:
+        attempts.popleft()
+    return len(attempts) >= _LOGIN_MAX_ATTEMPTS
+
+
+@app.before_request
+def _configure_session_cookie_secure():
+    # The session cookie's Secure flag is written by Flask's session interface
+    # when the response is finalised (after after_request runs), so it must be
+    # derived from the current request here rather than patched onto an already
+    # emitted cookie header. Secure over HTTPS, not over plain HTTP (the
+    # dashboard is commonly served over LAN/Tailscale without TLS).
+    app.config["SESSION_COOKIE_SECURE"] = bool(request.is_secure)
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if _is_authorized() and request.method == "GET":
+        return redirect(_safe_next(request.args.get("next")))
+    error = None
+    if not session.get("csrf_token"):
+        session["csrf_token"] = secrets.token_urlsafe(32)
+    if request.method == "POST":
+        username = request.form.get("username", "")
+        password = request.form.get("password", "")
+        if not secrets.compare_digest(request.form.get("csrf_token", ""), session.get("csrf_token", "")):
+            error = "The sign-in form expired. Refresh the page and try again."
+        elif _login_limited():
+            error = "Too many sign-in attempts. Please wait a few minutes and try again."
+        else:
+            _LOGIN_ATTEMPTS[request.remote_addr or "unknown"].append(time.monotonic())
+            configured_hash = _CONFIGURED_PASSWORD_HASH or _DUMMY_PASSWORD_HASH
+            try:
+                password_ok = check_password_hash(configured_hash, password) if password else False
+            except (TypeError, ValueError):
+                password_ok = False
+            if _CONFIGURED_PASSWORD_HASH and secrets.compare_digest(username.strip(), DASHBOARD_USERNAME) and password_ok:
+                session.clear()
+                session.permanent = True
+                session["authenticated"] = True
+                session_id = secrets.token_urlsafe(32)
+                db.create_dashboard_auth_session(session_id, int(time.time() + app.permanent_session_lifetime.total_seconds()))
+                session["auth_session_id"] = session_id
+                session["csrf_token"] = secrets.token_urlsafe(32)
+                return redirect(_safe_next(request.form.get("next")))
+            error = "Username or password is incorrect."
+    return render_template("login.html", error=error, next_url=_safe_next(request.args.get("next") or request.form.get("next")))
+
+
+@app.post("/logout")
+def logout():
+    if not _is_authorized():
+        return _unauthorized()
+    if not secrets.compare_digest(request.form.get("csrf_token", ""), session.get("csrf_token", "")):
+        abort(400)
+    db.delete_dashboard_auth_session(session["auth_session_id"])
+    session.clear()
+    return redirect(url_for("login"))
 
 
 def require_auth(view_func):
@@ -113,6 +201,11 @@ def require_auth(view_func):
     def decorated(*args, **kwargs):
         if not _is_authorized():
             return _unauthorized()
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            expected = session.get("csrf_token", "")
+            supplied = request.headers.get("X-CSRF-Token", "")
+            if not expected or not secrets.compare_digest(expected, supplied):
+                return jsonify({"ok": False, "error": "invalid CSRF token"}), 400
         return view_func(*args, **kwargs)
     return decorated
 
@@ -277,7 +370,7 @@ def audit_page():
 @app.errorhandler(404)
 def not_found(_error):
     if not _is_authorized():
-        return _unauthorized()  # unknown paths reveal nothing without the password
+        return _unauthorized()  # unknown paths reveal nothing to unauthenticated users
     if request.path.startswith("/api/"):
         return jsonify({"ok": False, "error": "not found"}), 404
     return render_template("404.html", page="404", boot=_boot("404")), 404

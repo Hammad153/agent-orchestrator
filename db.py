@@ -51,6 +51,26 @@ def transaction():
         conn.close()
 
 
+def create_dashboard_auth_session(session_id: str, expires_at: int) -> None:
+    with transaction() as conn:
+        conn.execute("DELETE FROM dashboard_auth_sessions WHERE expires_at <= ?", (int(time.time()),))
+        conn.execute("INSERT INTO dashboard_auth_sessions (session_id, expires_at) VALUES (?, ?)", (session_id, expires_at))
+
+
+def dashboard_auth_session_is_valid(session_id: str) -> bool:
+    with transaction() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM dashboard_auth_sessions WHERE session_id = ? AND expires_at > ?",
+            (session_id, int(time.time())),
+        ).fetchone()
+    return row is not None
+
+
+def delete_dashboard_auth_session(session_id: str) -> None:
+    with transaction() as conn:
+        conn.execute("DELETE FROM dashboard_auth_sessions WHERE session_id = ?", (session_id,))
+
+
 def init_db():
     with transaction() as conn:
         conn.execute(
@@ -143,6 +163,15 @@ def init_db():
                 native_id TEXT NOT NULL,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY (session_id, agent)
+            )
+            """
+        )
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS dashboard_auth_sessions (
+                session_id TEXT PRIMARY KEY,
+                expires_at INTEGER NOT NULL
             )
             """
         )

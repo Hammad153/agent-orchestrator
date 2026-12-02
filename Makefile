@@ -1,4 +1,4 @@
-.PHONY: help install install-dev setup run run-worker run-bot run-dashboard stop status clean compile lint typecheck test check dev verify-bot
+.PHONY: help install install-dev setup run run-worker run-bot run-dashboard stop status clean compile lint typecheck test check dev verify-bot generate-password
 
 # Default target
 help: ## Show this help message
@@ -18,11 +18,19 @@ setup: install ## First-time setup: copy .env.example to .env if missing
 	@if [ ! -f .env ]; then \
 		cp .env.example .env; \
 		echo ""; \
-		echo "Created .env. Edit it now with your TELEGRAM_BOT_TOKEN and DASHBOARD_PASSWORD."; \
+		echo "Created .env. Edit it now with your TELEGRAM_BOT_TOKEN, DASHBOARD_USERNAME, and DASHBOARD_PASSWORD_HASH."; \
+		echo "Run 'make generate-password' to create a password hash."; \
 		echo ""; \
 	else \
 		echo ".env already exists."; \
 	fi
+
+generate-password: ## Generate a scrypt password hash for DASHBOARD_PASSWORD_HASH (prompts for password)
+	@if [ ! -x .venv/bin/python ]; then \
+		echo "Error: venv not found. Run 'make install' first."; \
+		exit 1; \
+	fi
+	@.venv/bin/python -c 'from werkzeug.security import generate_password_hash; import getpass; print(generate_password_hash(getpass.getpass("Dashboard password: "), method="scrypt"))'
 
 # ------------------------------------------------------------
 # Run

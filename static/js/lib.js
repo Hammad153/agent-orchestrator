@@ -41,12 +41,13 @@ export class ApiError extends Error {
 /** `body` is sent as JSON; `form` (a FormData) is sent as a file upload instead. */
 export async function api(path, { method = 'GET', body, form } = {}) {
   let res;
+  const csrf = document.querySelector('meta[name="csrf-token"]')?.content;
   try {
     res = await fetch(path, form
-      ? { method, headers: { 'X-Requested-With': 'orchestrator' }, body: form }
+      ? { method, headers: { 'X-Requested-With': 'orchestrator', ...(csrf ? { 'X-CSRF-Token': csrf } : {}) }, body: form }
       : {
         method,
-        headers: body ? { 'Content-Type': 'application/json' } : undefined,
+        headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(csrf ? { 'X-CSRF-Token': csrf } : {}) },
         body: body ? JSON.stringify(body) : undefined,
       });
   } catch {
@@ -59,6 +60,9 @@ export async function api(path, { method = 'GET', body, form } = {}) {
     /* non-JSON body (e.g. a 401 page) */
   }
   if (!res.ok || (data && data.ok === false)) {
+    if (res.status === 401 && location.pathname !== '/login') {
+      location.assign(`/login?next=${encodeURIComponent(location.pathname + location.search)}`);
+    }
     // A bare "not found" from an /api/ path means the route itself is missing:
     // the page's scripts are newer than the server process still running.
     if (res.status === 404 && data && data.error === 'not found') {

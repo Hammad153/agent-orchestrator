@@ -5,13 +5,13 @@ Telegram paths (a single photo and an album).
 """
 
 import asyncio
-import base64
 import io
 import os
 import subprocess
 import tempfile
 from types import SimpleNamespace
 from unittest import mock
+from werkzeug.security import generate_password_hash
 
 from support import TMP_DIR, IsolatedDbTestCase
 
@@ -35,7 +35,8 @@ GIF = b"GIF89a" + b"\x00" * 32
 WEBP = b"RIFF\x24\x00\x00\x00WEBPVP8 " + b"\x00" * 32
 CHAT = "1001"
 PASSWORD = "test-password"
-AUTH = {"Authorization": "Basic " + base64.b64encode(f"user:{PASSWORD}".encode()).decode()}
+PASSWORD_HASH = generate_password_hash(PASSWORD, method="scrypt")
+AUTH = {}
 UPLOAD = {**AUTH, "X-Requested-With": "orchestrator"}
 
 
@@ -206,7 +207,19 @@ class DashboardTests(AttachmentTestCase):
     def setUp(self):
         super().setUp()
         dashboard.DASHBOARD_PASSWORD = PASSWORD
+        dashboard.DASHBOARD_USERNAME = "admin"
+        dashboard._CONFIGURED_PASSWORD_HASH = PASSWORD_HASH
+        dashboard._LOGIN_ATTEMPTS.clear()
         self.client = dashboard.app.test_client()
+        import re
+        page = self.client.get("/login").data
+        token = re.search(rb'name="csrf_token" value="([^"]+)', page).group(1).decode()
+        self.client.post("/login", data={"username": "admin", "password": PASSWORD, "csrf_token": token})
+        page = self.client.get("/").data.decode()
+        AUTH.clear()
+        AUTH.update({"X-CSRF-Token": page.split('name="csrf-token" content="')[1].split('"')[0]})
+        UPLOAD.clear()
+        UPLOAD.update({**AUTH, "X-Requested-With": "orchestrator"})
 
     def upload(self, *files, headers=UPLOAD):
         data = {"files": [(io.BytesIO(content), name) for content, name in files]}
@@ -227,7 +240,14 @@ class DashboardTests(AttachmentTestCase):
 
     def test_an_image_can_be_viewed_only_with_the_password(self):
         image = self.store()
+        csrf = AUTH["X-CSRF-Token"]
+        self.client.post("/logout", data={"csrf_token": csrf})
         self.assertEqual(self.client.get(f"/api/attachments/{image}").status_code, 401)
+        token = self.client.get("/login").data
+        import re
+        token = re.search(rb'name="csrf_token" value="([^"]+)', token).group(1).decode()
+        self.client.post("/login", data={"username": "admin", "password": PASSWORD, "csrf_token": token})
+        AUTH["X-CSRF-Token"] = self.client.get("/").data.decode().split('name="csrf-token" content="')[1].split('"')[0]
         response = self.client.get(f"/api/attachments/{image}", headers=AUTH)
         self.assertEqual((response.status_code, response.mimetype, response.data), (200, "image/png", PNG))
         self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
@@ -235,8 +255,8 @@ class DashboardTests(AttachmentTestCase):
         self.assertEqual(self.client.get("/api/attachments/..%2F..%2Forchestrator.db", headers=AUTH).status_code, 404)
 
     def test_uploading_needs_the_password_and_the_dashboard_header(self):
-        self.assertEqual(self.upload((PNG, "a.png"), headers={"X-Requested-With": "orchestrator"}).status_code, 401)
-        self.assertEqual(self.upload((PNG, "a.png"), headers=AUTH).status_code, 400)    # e.g. a form on another site
+        self.assertEqual(self.upload((PNG, "a.png"), headers={"X-Requested-With": "orchestrator"}).status_code, 400)
+        self.assertEqual(self.upload((PNG, "a.png"), headers=AUTH).status_code, 400)
 
     def test_one_bad_file_refuses_the_whole_upload(self):
         response = self.upload((PNG, "ok.png"), (b"<svg onload=alert(1)>", "bad.svg"))

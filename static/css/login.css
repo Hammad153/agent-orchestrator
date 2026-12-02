@@ -1,0 +1,22 @@
+.login-page { min-height: 100dvh; background: radial-gradient(ellipse at 50% 0%, color-mix(in srgb, var(--accent) 10%, var(--bg)), var(--bg) 58%); }
+.login-layout { min-height: 100dvh; display: grid; place-items: center; padding: 24px; }
+.login-card { width: min(100%, 420px); padding: clamp(28px, 6vw, 44px); background: var(--surface); border: 1px solid var(--line); border-radius: 16px; box-shadow: var(--shadow-pop); }
+.login-brand { padding: 0; margin-bottom: 44px; }
+.login-brand .brand-mark { width: 28px; height: 28px; }
+.login-intro { margin-bottom: 30px; }
+.login-eyebrow { color: var(--accent); font: 600 var(--text-2xs)/1.4 var(--font-mono); letter-spacing: .12em; margin-bottom: 10px; }
+.login-intro h1 { font-size: clamp(1.7rem, 6vw, 2rem); letter-spacing: -.04em; margin-bottom: 8px; }
+.login-intro > p:last-child { color: var(--muted); }
+.login-form { display: grid; gap: 10px; }
+.login-form label { margin-top: 8px; font-size: var(--text-sm); font-weight: 550; }
+.login-form input:not([type="hidden"]) { width: 100%; min-height: 44px; padding: 10px 12px; color: var(--text); background: var(--bg); border: 1px solid var(--line-strong); border-radius: var(--radius-md); }
+.login-form input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.password-wrap { position: relative; }
+.password-wrap input { padding-right: 66px !important; }
+.password-toggle { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); border: 0; background: transparent; color: var(--accent-strong); padding: 8px; font-size: var(--text-xs); }
+.login-submit { min-height: 44px; justify-content: center; margin-top: 18px; }
+.login-submit:disabled { opacity: .65; cursor: wait; }
+.login-error { padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--danger) 45%, transparent); border-radius: var(--radius-sm); color: var(--danger); background: var(--danger-soft); font-size: var(--text-sm); }
+.login-foot { color: var(--faint); font-size: var(--text-xs); text-align: center; margin-top: 28px; }
+.logout-form { margin: 0; }
+@media (max-width: 480px) { .login-layout { padding: 16px; } .login-card { padding: 28px 22px; } .login-brand { margin-bottom: 36px; } }
