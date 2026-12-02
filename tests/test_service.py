@@ -175,7 +175,7 @@ class FakeResumable(agents.AgentAdapter):
     def session_id_after_run(self, plan, working_dir):
         return plan.resume_id or plan.new_id
 
-    def run(self, command, working_dir=None, env=None, on_start=None, session=None):
+    def run(self, command, working_dir=None, env=None, on_start=None, session=None, images=None):
         self.calls.append((command, session))
         if session and session.resume_id and self.fail_resume:
             return "", "conversation gone", 1

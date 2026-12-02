@@ -122,7 +122,7 @@ function firstRun() {
   });
 }
 
-const render = createRenderer(({ status, tasks, activeTasks, sessions }) => {
+const render = createRenderer(({ status, tasks, activeTasks, sessions, health }) => {
   const head = headline(status);
   const counts = status.counts;
   const active = [...activeTasks].reverse(); // oldest first = execution order
@@ -131,6 +131,10 @@ const render = createRenderer(({ status, tasks, activeTasks, sessions }) => {
 
   const hero = h('header', { class: 'hero' },
     h('div', { class: 'hero-status', dataset: { state: head.state } }, signal(head.state), h('p', { class: 'hero-text' }, head.text)),
+    health && h('div', { class: 'hero-note' },
+      health.worker_operational
+        ? h('span', { class: 'chip chip-state chip-state-on', title: 'Worker is operational' }, icon('play'), 'Worker online')
+        : h('span', { class: 'chip chip-state chip-state-off', title: 'No worker detected' }, icon('stop'), 'Worker offline')),
     h('div', { class: 'stats' },
       stat('running', counts.running || 0),
       stat('pending', counts.pending || 0),
@@ -171,12 +175,13 @@ onTick(mountView({
   what: 'the overview',
   skeleton: h('div', { class: 'section' }, skeletonList(6)),
   load: async (status) => {
-    const [{ tasks }, { tasks: activeTasks }, { sessions }] = await Promise.all([
+    const [{ tasks }, { tasks: activeTasks }, { sessions }, health] = await Promise.all([
       api('/api/tasks?limit=60&compact=1'),
       api(`/api/tasks?limit=${ACTIVE_SIZE}&compact=1&status=active`),
       api('/api/sessions'),
+      api('/api/health').catch(() => ({ worker_operational: false })),
     ]);
-    return { status: { counts: status.counts, total: status.total, worker_running: status.worker_running }, tasks, activeTasks, sessions };
+    return { status: { counts: status.counts, total: status.total, worker_running: status.worker_running }, tasks, activeTasks, sessions, health };
   },
   render,
 }));

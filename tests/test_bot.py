@@ -225,4 +225,5 @@ class DeliveryTests(BotTestCase):
         handlers = application.handlers[0]
         commands = {c for h in handlers if hasattr(h, "commands") for c in h.commands}
         self.assertTrue({"start", "task", "sessions", "status", "processes", "register", "check", "done", "agents", "stop", "help"} <= commands)
-        self.assertEqual(len(handlers), len(commands) + 2)   # + buttons + free text
+        self.assertEqual(len(handlers), len(commands) + 3)   # + buttons + free text + images
+        self.assertIn(bot.on_images, [h.callback for h in handlers])

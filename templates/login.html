@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<title>Sign in · Orchestrator</title>
+<script>document.documentElement.dataset.theme = localStorage.getItem('orch-theme') || 'dark';</script>
+<link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}" type="image/svg+xml">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/tokens.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/login.css') }}">
+</head>
+<body class="login-page">
+{% include "_icons.html" %}
+<main class="login-layout">
+  <section class="login-card" aria-labelledby="login-title">
+    <a class="brand login-brand" href="/login" aria-label="Orchestrator home">
+      <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-brand"/></svg>
+      <span class="brand-name">Orchestrator</span>
+    </a>
+    <div class="login-intro">
+      <p class="login-eyebrow">WORKSPACE ACCESS</p>
+      <h1 id="login-title">Welcome back</h1>
+      <p>Sign in to manage your tasks, agents, and sessions.</p>
+    </div>
+    <form method="post" action="/login" class="login-form">
+      <input type="hidden" name="next" value="{{ next_url }}">
+      <input type="hidden" name="csrf_token" value="{{ session.get('csrf_token', '') }}">
+      {% if error %}<p class="login-error" role="alert">{{ error }}</p>{% endif %}
+      <label for="username">Username</label>
+      <input id="username" name="username" type="text" autocomplete="username" required autofocus maxlength="128">
+      <label for="password">Password</label>
+      <div class="password-wrap">
+        <input id="password" name="password" type="password" autocomplete="current-password" required>
+        <button class="password-toggle" type="button" aria-label="Show password" aria-pressed="false">Show</button>
+      </div>
+      <button class="btn btn-primary login-submit" type="submit">Sign in</button>
+    </form>
+    <p class="login-foot">Private administrator dashboard</p>
+  </section>
+</main>
+<script>
+  const form = document.querySelector('.login-form');
+  const password = document.querySelector('#password');
+  const toggle = document.querySelector('.password-toggle');
+  toggle.addEventListener('click', () => {
+    const visible = password.type === 'password';
+    password.type = visible ? 'text' : 'password';
+    toggle.textContent = visible ? 'Hide' : 'Show';
+    toggle.setAttribute('aria-label', visible ? 'Hide password' : 'Show password');
+    toggle.setAttribute('aria-pressed', String(visible));
+  });
+  form.addEventListener('submit', () => {
+    const button = form.querySelector('[type="submit"]');
+    button.disabled = true;
+    button.textContent = 'Signing in…';
+  });
+</script>
+</body>
+</html>

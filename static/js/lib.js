@@ -38,14 +38,18 @@ export class ApiError extends Error {
   }
 }
 
-export async function api(path, { method = 'GET', body } = {}) {
+/** `body` is sent as JSON; `form` (a FormData) is sent as a file upload instead. */
+export async function api(path, { method = 'GET', body, form } = {}) {
   let res;
+  const csrf = document.querySelector('meta[name="csrf-token"]')?.content;
   try {
-    res = await fetch(path, {
-      method,
-      headers: body ? { 'Content-Type': 'application/json' } : undefined,
-      body: body ? JSON.stringify(body) : undefined,
-    });
+    res = await fetch(path, form
+      ? { method, headers: { 'X-Requested-With': 'orchestrator', ...(csrf ? { 'X-CSRF-Token': csrf } : {}) }, body: form }
+      : {
+        method,
+        headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(csrf ? { 'X-CSRF-Token': csrf } : {}) },
+        body: body ? JSON.stringify(body) : undefined,
+      });
   } catch {
     throw new ApiError('Can’t reach the orchestrator. Check that the dashboard is still running.', 0);
   }
@@ -56,6 +60,9 @@ export async function api(path, { method = 'GET', body } = {}) {
     /* non-JSON body (e.g. a 401 page) */
   }
   if (!res.ok || (data && data.ok === false)) {
+    if (res.status === 401 && location.pathname !== '/login') {
+      location.assign(`/login?next=${encodeURIComponent(location.pathname + location.search)}`);
+    }
     // A bare "not found" from an /api/ path means the route itself is missing:
     // the page's scripts are newer than the server process still running.
     if (res.status === 404 && data && data.error === 'not found') {
@@ -173,6 +180,13 @@ export function elapsed(task) {
 }
 
 export const taskUrl = (id) => `/task/${id}`;
+export const attachmentUrl = (id) => `/api/attachments/${encodeURIComponent(id)}`;
+
+export function formatBytes(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 export const sessionUrl = (id) => `/sessions/${encodeURIComponent(id)}`;
 
 // ------------------------------------------------------------ feedback

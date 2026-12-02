@@ -7,7 +7,6 @@ through these functions, so none of them re-implements engine behaviour.
 from __future__ import annotations
 
 import json
-import logging
 import os
 import signal
 import subprocess
@@ -16,7 +15,11 @@ import time
 from typing import Callable
 
 import agents
+import attachments
 import db
+import logging_config
+
+logger = logging_config.get_logger(__name__)
 
 CANCELLED_OUTPUT = "Cancelled by user"
 INTERRUPTED_ERROR = "Interrupted: the agent process is gone (worker stopped or machine restarted)"
@@ -31,12 +34,32 @@ LITERAL_AGENTS = ("shell", "python")
 
 AGENT_PROCESS_NAMES = ("opencode", "claude", "codex")
 
-logger = logging.getLogger(__name__)
-
 # How a continuation actually ran.
 NATIVE = "native"      # the agent resumed its own earlier conversation
 CONTEXT = "context"    # a fresh agent run, with the previous task summarised in the prompt
 PREVIOUS_RESULT_CHARS = 1500
+
+# ----------------------------------------------------------------- retry policy
+
+# Failures that are retried automatically: worker-internal errors (adapter bugs)
+# and vanished agent processes (the worker or machine restarted mid-task).
+# A non-zero agent exit code -- including a timeout -- is a genuine task
+# failure and is NOT retried automatically (the user can retry manually).
+RETRYABLE_ERROR_PREFIXES = ("Interrupted", "Worker error")
+
+
+def is_transient_error(error: str | None, returncode: int) -> bool:
+    """True when a failure is infrastructure-related and safe to retry.
+
+    Deliberately narrow: only worker-internal errors and vanished agent
+    processes count. A non-zero agent exit code -- including a timeout, which
+    usually means the task genuinely needed more time -- is a permanent
+    failure and is never automatically retried (the user can retry manually,
+    possibly with a higher timeout).
+    """
+    if error is None:
+        return False
+    return any(error.startswith(prefix) for prefix in RETRYABLE_ERROR_PREFIXES)
 
 
 # ----------------------------------------------------------------- state
@@ -167,10 +190,15 @@ def execute_task(task: dict) -> dict:
     # The adapter, when this task's conversation should be remembered for later resumes.
     keeper = adapter if (session_id and adapter is not None and adapter.supports_resume) else None
 
+    # Images only ever go to an agent that takes them: a literal agent's text is
+    # run exactly as written, so nothing about them may be appended to it.
+    images = attachments.task_image_paths(task_id) if agents.accepts_images(agent) else []
+    request = task["command"] + attachments.prompt_block(images)
+
     def run(command: str, plan):
         return agents.run_task_command(
             agent, command, working_dir=working_dir, env=env,
-            on_start=lambda pid: _register_process(task_id, pid), session=plan,
+            on_start=lambda pid: _register_process(task_id, pid), session=plan, images=images,
         )
 
     stop_beating = threading.Event()
@@ -184,7 +212,7 @@ def execute_task(task: dict) -> dict:
     plan = None
     try:
         mode = None
-        command = task["command"]
+        command = request
         # Literal agents run their text as-is: nothing may ever be appended to it.
         if task.get("continues") and agent not in LITERAL_AGENTS:
             native_id = resumable_session(session_id, agent, working_dir)
@@ -203,15 +231,41 @@ def execute_task(task: dict) -> dict:
             # The agent's conversation is gone. Record the real mode, and start fresh.
             plan = keeper.new_session_plan(_session_title(task))
             db.set_task_continuation(task_id, CONTEXT)
-            output, response, returncode = run(task["command"] + context_block(task), plan)
+            output, response, returncode = run(request + context_block(task), plan)
     except Exception as exc:  # an adapter bug must not kill the worker loop
         stop_beating.set()
-        recorded = db.finish_task(task_id, error=f"Worker error: {exc}")
-        return {"recorded": recorded, "returncode": 1, "output": "", "response": str(exc)}
+        return _record_result(task, 1, "", str(exc), f"Worker error: {exc}", keeper, session_id, working_dir, agent, plan)
     finally:
         stop_beating.set()
 
-    recorded = db.finish_task(task_id, output=output, response=response, error=_exit_error(returncode))
+    return _record_result(task, returncode, output, response, _exit_error(returncode), keeper, session_id, working_dir, agent, plan)
+
+
+def _record_result(task: dict, returncode: int, output: str, response: str, error: str | None,
+                   keeper, session_id: str | None, working_dir: str | None, agent: str, plan) -> dict:
+    """Record a task outcome, retrying transient failures with exponential backoff.
+
+    A transient failure (timeout, lost agent process, worker error) is put back
+    into the queue with an exponentially growing delay, up to max_retries. A
+    permanent failure (any other non-zero exit) is recorded as failed once.
+    Cancelled and completed tasks are never retried.
+    """
+    task_id = task["id"]
+    retryable = is_transient_error(error, returncode)
+    retry_count = task.get("retry_count") or 0
+    max_retries = task.get("max_retries") or db.DEFAULT_MAX_RETRIES
+
+    if error and retryable and retry_count < max_retries:
+        delay = db.retry_delay_seconds(retry_count + 1)
+        if db.requeue_for_retry(task_id, delay):
+            db.audit_log("task_retried", "task", task_id, "system",
+                         {"attempt": retry_count + 1, "delay_seconds": delay, "error": error,
+                          "returncode": returncode})
+            logger.info("Task %s failed (%s); retry #%d in %.0fs", task_id, error, retry_count + 1, delay)
+            return {"recorded": True, "returncode": returncode, "output": output, "response": response,
+                    "retry_scheduled": True, "delay_seconds": delay}
+
+    recorded = db.finish_task(task_id, output=output, response=response, error=error)
     # Remember the agent's conversation only for a run that really happened and
     # was not cancelled — after recording, so a slow lookup never delays the result.
     if recorded and keeper is not None and session_id and plan is not None and returncode in (0, 124):
@@ -222,7 +276,8 @@ def execute_task(task: dict) -> dict:
         except Exception:
             # Only costs a later native resume; the attach-context fallback still works.
             logger.exception("Could not record the agent conversation for task %s", task_id)
-    return {"recorded": recorded, "returncode": returncode, "output": output, "response": response}
+    return {"recorded": recorded, "returncode": returncode, "output": output, "response": response,
+            "retry_scheduled": False}
 
 
 def _register_process(task_id: int, pid: int) -> None:
@@ -247,6 +302,18 @@ def run_next_task(on_finished: Callable[[dict, dict], None] | None = None) -> bo
     if on_finished and result["recorded"]:
         on_finished(task, result)
     return True
+
+
+def dispatch_due_schedules() -> list[int]:
+    """Create tasks for every schedule that is due right now.
+
+    Safe to call from any worker; dispatch itself is atomic in the database so
+    two workers never enqueue the same schedule execution. Returns created task ids.
+    """
+    created = db.dispatch_due_schedules()
+    for task_id in created:
+        logger.info("Schedule dispatched task #%s", task_id)
+    return created
 
 
 def worker_seems_alive() -> bool:

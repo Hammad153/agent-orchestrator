@@ -16,6 +16,17 @@
         <p class="field-error" id="c-command-error" hidden>Enter a command or prompt to queue.</p>
       </div>
 
+      <div class="field attach" id="c-attach">
+        <div class="attach-bar">
+          <button class="btn btn-ghost btn-sm" type="button" id="c-attach-add">
+            <svg class="icon" aria-hidden="true"><use href="#i-image"/></svg>Attach images
+          </button>
+          <p class="field-hint" id="c-attach-hint" aria-live="polite"></p>
+        </div>
+        <input type="file" id="c-files" multiple hidden tabindex="-1" aria-label="Images to attach">
+        <ul class="attach-list" id="c-attach-list" aria-label="Attached images"></ul>
+      </div>
+
       <fieldset class="field">
         <legend class="label">Agent</legend>
         <div class="segmented" id="c-agents" role="radiogroup" aria-label="Agent"></div>
@@ -50,6 +61,15 @@
             <button class="btn btn-ghost btn-sm" type="button" id="c-env-add">
               <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>Add variable
             </button>
+          </div>
+          <div class="field">
+            <label class="label" for="c-priority">Priority</label>
+            <select class="input" id="c-priority">
+              <option value="normal">Normal</option>
+              <option value="high">High</option>
+              <option value="low">Low</option>
+            </select>
+            <p class="field-hint">High-priority tasks are picked up first, within their session and folder locks.</p>
           </div>
         </div>
       </details>

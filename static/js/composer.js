@@ -1,6 +1,6 @@
 // The task composer: one dialog for new tasks, follow-ups and re-runs.
 
-import { api, boot, h, icon, taskUrl, toast } from './lib.js';
+import { api, attachmentUrl, boot, formatBytes, h, icon, taskUrl, toast } from './lib.js';
 
 const PLACEHOLDERS = {
   shell: 'ls -la',
@@ -9,8 +9,12 @@ const PLACEHOLDERS = {
 };
 const LAST_AGENT_KEY = 'orch-last-agent';
 
+const limits = boot.images;
+
 const els = {};
 let parentTaskId = null;
+/** Images going with the task: {name, size, src, file?} until uploaded, then also {id}. */
+let attached = [];
 let sessionDirs = new Map();
 let onQueued = () => {};
 let defaultPreset = () => ({});
@@ -28,9 +32,12 @@ function rememberedAgent() {
   return agentNames().includes('shell') ? 'shell' : agentNames()[0];
 }
 
+const acceptsImages = () => Boolean(boot.agents.find((a) => a.name === selectedAgent())?.accepts_images);
+
 function updateAgentHint() {
   const agent = boot.agents.find((a) => a.name === selectedAgent());
   if (!agent) return;
+  els.attach.hidden = !agent.accepts_images; // shell and python run their text literally
   els.command.placeholder = PLACEHOLDERS[agent.name] || PLACEHOLDERS.default;
   els.agentHint.dataset.tone = agent.available ? '' : 'warn';
   els.agentHint.textContent = agent.available
@@ -43,6 +50,72 @@ function renderAgents() {
     h('label', {},
       h('input', { type: 'radio', name: 'agent', value: agent.name, onchange: updateAgentHint }),
       h('span', {}, agent.name))));
+}
+
+function setAttachHint(problem = '') {
+  els.attachHint.dataset.tone = problem ? 'warn' : '';
+  els.attachHint.textContent = problem || `Paste, drop or pick up to ${limits.max_count} images.`;
+}
+
+const releasePreview = (item) => { if (item.src.startsWith('blob:')) URL.revokeObjectURL(item.src); };
+
+function renderAttached() {
+  els.attachList.replaceChildren(...attached.map((item) =>
+    h('li', { class: 'attach-item' },
+      h('img', { src: item.src, alt: '' }),
+      h('span', { class: 'attach-meta' },
+        h('span', { class: 'attach-name', title: item.name }, item.name),
+        h('span', { class: 'attach-size' }, formatBytes(item.size))),
+      h('button', {
+        class: 'icon-btn', type: 'button', 'aria-label': `Remove ${item.name}`,
+        onclick: () => {
+          releasePreview(item);
+          attached = attached.filter((other) => other !== item);
+          renderAttached();
+          setAttachHint();
+          els.attachAdd.focus();
+        },
+      }, icon('x')))));
+}
+
+function setAttached(items) {
+  attached.forEach(releasePreview);
+  attached = items;
+  renderAttached();
+  setAttachHint();
+}
+
+/** Add picked, pasted or dropped files, saying plainly which ones were left out and why. */
+function addFiles(files) {
+  const skipped = [];
+  let next = attached;
+  for (const file of files) {
+    const name = file.name || 'pasted image';
+    if (!limits.types.includes(file.type)) skipped.push(`${name} isn’t a PNG, JPEG, GIF or WebP image`);
+    else if (file.size > limits.max_bytes) skipped.push(`${name} is larger than ${formatBytes(limits.max_bytes)}`);
+    else if (next.length >= limits.max_count) {
+      skipped.push(`a task takes at most ${limits.max_count} images`);
+      break;
+    } else next = [...next, { name, size: file.size, src: URL.createObjectURL(file), file }];
+  }
+  attached = next;
+  renderAttached();
+  setAttachHint(skipped.length ? `Left out: ${skipped.join('; ')}.` : '');
+}
+
+/** Upload the images not sent yet and return every attached image's id, in order. */
+async function uploadAttached() {
+  const fresh = attached.filter((item) => !item.id);
+  if (fresh.length) {
+    const form = new FormData();
+    for (const item of fresh) form.append('files', item.file, item.name);
+    const { attachments } = await api('/api/attachments', { method: 'POST', form });
+    const ids = new Map(fresh.map((item, index) => [item, attachments[index].id]));
+    // Remembered, so a failed queue attempt does not upload them a second time.
+    attached = attached.map((item) => (ids.has(item) ? { ...item, id: ids.get(item) } : item));
+    renderAttached();
+  }
+  return attached.map((item) => item.id);
 }
 
 function addEnvRow(key = '', value = '') {
@@ -115,12 +188,17 @@ async function submit(event) {
     working_dir: els.dir.value.trim(),
   };
   if (Object.keys(env).length) body.env_vars = env;
+  if (els.priority.value !== 'normal') body.priority = els.priority.value;
   if (parentTaskId != null) body.parent_task_id = parentTaskId;
 
   setError('');
   els.submit.disabled = true;
-  els.submit.textContent = 'Queueing…';
   try {
+    if (attached.length && acceptsImages()) {
+      els.submit.textContent = 'Uploading…';
+      body.attachment_ids = await uploadAttached();
+    }
+    els.submit.textContent = 'Queueing…';
     const data = await api('/api/task', { method: 'POST', body });
     try {
       localStorage.setItem(LAST_AGENT_KEY, agent);
@@ -146,7 +224,8 @@ export function setDefaultPreset(fn) {
 /**
  * Open the composer.
  * @param {{command?: string, agent?: string, session_id?: string, working_dir?: string,
- *          env?: Record<string, string>, parent_task_id?: number, title?: string}} [preset]
+ *          env?: Record<string, string>, parent_task_id?: number, title?: string,
+ *          attachments?: {id: string, name: string, size: number}[]}} [preset]
  */
 export function openComposer(preset) {
   const p = preset || defaultPreset() || {};
@@ -163,6 +242,7 @@ export function openComposer(preset) {
   els.command.setAttribute('aria-invalid', 'false');
   els.commandError.hidden = true;
   setError('');
+  setAttached((p.attachments || []).map((a) => ({ id: a.id, name: a.name, size: a.size, src: attachmentUrl(a.id) })));
 
   const agent = agentNames().includes(p.agent) ? p.agent : rememberedAgent();
   for (const input of els.agents.querySelectorAll('input')) input.checked = input.value === agent;
@@ -170,6 +250,7 @@ export function openComposer(preset) {
 
   els.session.value = p.session_id || '';
   els.dir.value = p.working_dir || '';
+  els.priority.value = p.priority || 'normal';
   els.env.replaceChildren();
   for (const [key, value] of Object.entries(p.env || {})) addEnvRow(key, value);
   els.context.open = Boolean(p.session_id || p.working_dir || els.env.children.length);
@@ -181,6 +262,36 @@ export function openComposer(preset) {
   els.command.focus();
 }
 
+function initAttachments() {
+  els.files.accept = limits.types.join(',');
+  els.attachAdd.addEventListener('click', () => els.files.click());
+  els.files.addEventListener('change', () => {
+    addFiles([...els.files.files]);
+    els.files.value = ''; // so the same file can be picked again after removing it
+  });
+  els.command.addEventListener('paste', (event) => {
+    const files = [...(event.clipboardData?.files || [])];
+    if (!files.length || !acceptsImages()) return; // plain text pastes as usual
+    event.preventDefault();
+    addFiles(files);
+  });
+  const carriesFiles = (event) => [...(event.dataTransfer?.types || [])].includes('Files');
+  els.dialog.addEventListener('dragover', (event) => {
+    if (!carriesFiles(event) || !acceptsImages()) return;
+    event.preventDefault();
+    els.dialog.classList.add('dropping');
+  });
+  els.dialog.addEventListener('dragleave', (event) => {
+    if (!els.dialog.contains(event.relatedTarget)) els.dialog.classList.remove('dropping');
+  });
+  els.dialog.addEventListener('drop', (event) => {
+    if (!carriesFiles(event)) return;
+    event.preventDefault(); // never let the browser navigate to a dropped file
+    els.dialog.classList.remove('dropping');
+    if (acceptsImages()) addFiles([...event.dataTransfer.files]);
+  });
+}
+
 export function initComposer(options = {}) {
   onQueued = options.onQueued || onQueued;
   const $ = (id) => document.getElementById(id);
@@ -189,8 +300,12 @@ export function initComposer(options = {}) {
     command: $('c-command'), commandError: $('c-command-error'), agents: $('c-agents'), agentHint: $('c-agent-hint'),
     context: $('c-context'), contextHint: $('c-context-hint'), session: $('c-session'), sessionList: $('c-session-list'),
     dir: $('c-dir'), dirHint: $('c-dir-hint'), env: $('c-env'), error: $('c-error'), submit: $('c-submit'),
+    attach: $('c-attach'), attachAdd: $('c-attach-add'), attachHint: $('c-attach-hint'),
+    attachList: $('c-attach-list'), files: $('c-files'),
+    priority: $('c-priority'),
   });
   renderAgents();
+  initAttachments();
 
   els.form.addEventListener('submit', submit);
   els.dialog.querySelectorAll('[data-close]').forEach((btn) => btn.addEventListener('click', () => els.dialog.close()));

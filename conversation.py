@@ -8,14 +8,17 @@ an agent itself and never reports a state it did not read from the database.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import secrets
 import time
 import urllib.parse
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
 import agents as agent_registry
+import attachments
 import bot_views as views
 import chat_store
 import db
@@ -32,6 +35,7 @@ LIST_LIMIT = 8
 LITERAL_AGENTS = service.LITERAL_AGENTS
 LISTING_FRESH_SECONDS = 30 * 60
 DEFAULT_REGISTER_AGENT = "opencode"
+IMAGES_TTL_SECONDS = PENDING_TTL_SECONDS   # images sent without a task are held this long for the next one
 
 
 @dataclass
@@ -86,6 +90,33 @@ class Conversation:
         finally:
             ctx["touched"] = time.time()
             chat_store.save_context(chat_id, ctx)
+
+    def handle_images(self, chat_id: str, attachment_ids: list[str], caption: str = "") -> list[Reply]:
+        """Images arrived. With a caption they go with that request; without one they wait for the next task."""
+        dropped = self.hold_images(chat_id, attachment_ids)
+        notes = [Reply(f"A task takes at most {attachments.MAX_IMAGES_PER_TASK} images, so I left out the last {dropped}.")] if dropped else []
+        if caption.strip():
+            return [*notes, *self.handle_text(chat_id, caption)]
+        held = len(self._held_images(chat_store.load_context(chat_id)))
+        text = (f"📎 {views.image_count(held)} ready. Tell me what the agent should do with "
+                f"{'it' if held == 1 else 'them'} — {'it goes' if held == 1 else 'they go'} with your next task.")
+        return [*notes, Reply(text, [[self._btn(chat_id, "Discard", do="forget")]])]
+
+    def hold_images(self, chat_id: str, attachment_ids: list[str]) -> int:
+        """Keep stored images for this chat's next task. Returns how many did not fit."""
+        ctx = chat_store.load_context(chat_id)
+        held = [*self._held_images(ctx), *attachment_ids]
+        ctx["images"] = {"ids": held[:attachments.MAX_IMAGES_PER_TASK], "at": time.time()}
+        chat_store.save_context(chat_id, ctx)
+        return max(0, len(held) - attachments.MAX_IMAGES_PER_TASK)
+
+    @staticmethod
+    def _held_images(ctx: dict) -> list[str]:
+        held = ctx.get("images")
+        if held and time.time() - held.get("at", 0) < IMAGES_TTL_SECONDS:
+            return list(held.get("ids") or [])
+        ctx.pop("images", None)
+        return []
 
     def queue_explicit(self, chat_id: str, agent: str, command: str, session_id: str | None, working_dir: str | None) -> list[Reply]:
         """The /task command: everything is spelled out, so nothing is inferred."""
@@ -191,6 +222,9 @@ class Conversation:
             "register_project": lambda: self._register_project(chat_id, ctx, intent),
             "list_agents": lambda: self._list_agents(chat_id),
             "list_projects": lambda: self._list_projects(chat_id, ctx),
+            "templates": lambda: self._templates(chat_id, ctx),
+            "schedules": lambda: self._schedules(chat_id, ctx),
+            "retry": lambda: self._retry_failed(chat_id, ctx),
             "help": lambda: [Reply(views.HELP_TEXT)],
             "chat": lambda: [Reply(esc(intent.reply or "I’m here. Tell me what you’d like an agent to do, or ask what’s running."))],
             "clarify": lambda: self._menu(chat_id, esc(intent.reply or "Could you say a bit more about what you need?")),
@@ -226,6 +260,15 @@ class Conversation:
             return self._retry(chat_id, ctx, payload["task"])
         if do == "redo":
             return self._redo(chat_id, ctx, payload)
+        if do == "retry":
+            task_id = payload["task"]
+            task = db.get_task_by_id(task_id)
+            if not task or service.task_state(task) not in ("failed", "cancelled"):
+                return [Reply(f"Task #{task_id} can’t be retried right now.")]
+            if not db.reset_task_for_retry(task_id):
+                return [Reply(f"Task #{task_id} couldn’t be retried.")]
+            chat_store.set_watch(task_id, "queued", chat_id=chat_id)
+            return [Reply(f"🔁 Retrying #{task_id}.")]
         if do == "task":
             return self._task_card(chat_id, ctx, payload["task"])
         if do == "stop_ask":
@@ -256,7 +299,12 @@ class Conversation:
                                                        agent=payload.get("agent"), path=payload.get("cwd")), None)
         if do == "forget":
             ctx.pop("pending", None)
+            ctx.pop("images", None)
             return [Reply("No problem — dropped it.")]
+        if do == "template":
+            return self._run_template_by_name(chat_id, payload["name"])
+        if do == "schedule":
+            return self._toggle_schedule(chat_id, payload["name"])
         return [Reply("I don’t know that button any more. Ask me again.")]
 
     # --------------------------------------------------------- delegate
@@ -402,7 +450,7 @@ class Conversation:
         previous = self._latest_task(session_name) if continues and session_name else None
         return self._queue(chat_id, ctx, agent=agent, prompt=prompt, session_name=session_name,
                            working_dir=working_dir, previous=previous, project=project,
-                           continues=continues and previous is not None)
+                           continues=continues and previous is not None, attachment_ids=draft.get("images"))
 
     def _project_buttons(self) -> list[list[tuple[str, dict]]]:
         return self._choices("project", [p["name"] for p in chat_store.list_projects()][:LIST_LIMIT])
@@ -415,14 +463,30 @@ class Conversation:
 
     def _queue(self, chat_id: str, ctx: dict, *, agent: str, prompt: str, session_name: str | None,
                working_dir: str | None, previous: dict | None, project: dict | None = None,
-               continues: bool = False, lead: str | None = None) -> list[Reply]:
+               continues: bool = False, lead: str | None = None,
+               attachment_ids: list[str] | None = None) -> list[Reply]:
+        """Queue the task. attachment_ids=None means "whatever images this chat is holding"."""
         ok, error = agent_registry._validate_working_dir(working_dir)
         if not ok:
             return [Reply(f"I can’t run that: {esc(error)}. Nothing was queued.")]
 
+        from_chat = attachment_ids is None
+        images = self._held_images(ctx) if attachment_ids is None else attachment_ids
+        if images and not agent_registry.accepts_images(agent):
+            # Never dropped silently: they stay held for a task that can use them.
+            lead = "\n\n".join(filter(None, [lead, f"📎 {esc(views.agent_name(agent))} can’t take images, so "
+                                               f"{'I kept yours' if from_chat else 'they were left out'}."]))
+            images = []
         ahead = len(db.get_tasks(200, active_only=True))
-        task_id = db.add_task(prompt, agent=agent, session_id=session_name, working_dir=working_dir,
-                              parent_task_id=previous["id"] if previous else None, continues=continues)
+        try:
+            task_id = db.add_task(prompt, agent=agent, session_id=session_name, working_dir=working_dir,
+                                  parent_task_id=previous["id"] if previous else None, continues=continues,
+                                  attachment_ids=images)
+        except db.UnknownAttachmentError:
+            ctx.pop("images", None)
+            return [Reply("Those images are no longer available — send them again with your request. Nothing was queued.")]
+        if images and from_chat:
+            ctx.pop("images", None)
         task = db.get_task_by_id(task_id)
 
         if project is None:
@@ -698,7 +762,8 @@ class Conversation:
         previous = db.get_task_by_id(task["parent_task_id"]) if task.get("parent_task_id") else None
         return self._queue(chat_id, ctx, agent=task["agent"], prompt=task["command"], session_name=task.get("session_id"),
                            working_dir=task.get("working_dir"), previous=previous,
-                           continues=bool(task.get("continues")) and previous is not None, lead=f"🔁 Retrying #{task_id}.")
+                           continues=bool(task.get("continues")) and previous is not None, lead=f"🔁 Retrying #{task_id}.",
+                           attachment_ids=[a["id"] for a in db.get_task_attachments(task_id)])
 
     def finished_buttons(self, chat_id: str, task: dict) -> list[list[Button]]:
         """Buttons under a completion notice (used by the task watcher)."""
@@ -748,6 +813,89 @@ class Conversation:
         lines = ["<b>Projects</b>", "", *[f"{i}. <b>{esc(p['name'])}</b>\n     <code>{esc(p['working_dir'])}</code>" for i, p in enumerate(shown, start=1)]]
         lines += ["", "Say e.g. “ask Claude to review the API in the first one”."]
         return [Reply("\n".join(lines))]
+
+    def _templates(self, chat_id: str, ctx: dict) -> list[Reply]:
+        templates = db.list_templates()
+        if not templates:
+            return [Reply("No saved templates yet. Create one from the dashboard or ask me to “create a template for …”.")]
+        shown = templates[:LIST_LIMIT]
+        lines = ["<b>Saved templates</b>", ""]
+        for i, t in enumerate(shown, start=1):
+            env = ""
+            if t.get("env_vars"):
+                try:
+                    keys = list(json.loads(t["env_vars"]).keys())
+                    env = f" · {len(keys)} env var{len(keys) == 1 and '' or 's'}"
+                except ValueError:
+                    pass
+            lines.append(f"{i}. <b>{esc(t['name'])}</b> [{esc(t['agent'])}{env}]\n     {esc(t['command'][:80])}{'…' if len(t['command']) > 80 else ''}")
+        lines += ["", "Say e.g. “run the nightly tests template”."]
+        buttons = [self._btn(chat_id, f"{i}. {t['name'][:24]}", do="template", name=t["name"]) for i, t in enumerate(shown, start=1)]
+        link = self._dashboard_button("/templates")
+        rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+        if link:
+            rows.append([link])
+        return [Reply("\n".join(lines), rows)]
+
+    def _schedules(self, chat_id: str, ctx: dict) -> list[Reply]:
+        schedules = db.list_schedules(enabled_only=True)
+        if not schedules:
+            return [Reply("No schedules are active right now. Create one from the dashboard’s Schedules page.")]
+        lines = ["<b>Active schedules</b>", ""]
+        for i, s in enumerate(schedules[:LIST_LIMIT], start=1):
+            nxt = next_run_label(s.get("next_run_at"))
+            lines.append(f"{i}. <b>{esc(s['name'])}</b> [{esc(s['agent'])}] {esc(s['cron_expr'])} — next {nxt}")
+        lines += ["", "Say e.g. “disable the nightly health check.”"]
+        buttons = [self._btn(chat_id, f"{i}. {s['name'][:24]}", do="schedule", name=s["name"]) for i, s in enumerate(schedules[:LIST_LIMIT], start=1)]
+        link = self._dashboard_button("/schedules")
+        rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+        if link:
+            rows.append([link])
+        return [Reply("\n".join(lines), rows)]
+
+    def _retry_failed(self, chat_id: str, ctx: dict) -> list[Reply]:
+        failed = [t for t in db.get_tasks(50) if service.task_state(t) == "failed"]
+        if not failed:
+            return [Reply("Nothing has failed recently. ✅")]
+        lines = ["<b>Retry failed tasks</b>", ""]
+        for t in failed[:LIST_LIMIT]:
+            lines.append(f"• #{t['id']} {esc(views.title(t, 60))} — {esc(t.get('error') or 'failed')}")
+        lines += ["", "Tap one to retry it, or retry them from the dashboard’s Tasks page."]
+        buttons = [self._btn(chat_id, f"#{t['id']} retry", do="retry", task=t["id"]) for t in failed[:LIST_LIMIT]]
+        return [Reply("\n".join(lines), [buttons[i:i + 2] for i in range(0, len(buttons), 2)])]
+
+    def _run_template_by_name(self, chat_id: str, name: str) -> list[Reply]:
+        template = next((t for t in db.list_templates() if t["name"] == name), None)
+        if not template:
+            return [Reply(f"I don’t have a template called “{esc(name)}”.")]
+        env: dict[str, str] = {}
+        if template.get("env_vars"):
+            try:
+                env = json.loads(template["env_vars"]) or {}
+            except ValueError:
+                pass
+        try:
+            task_id = db.execute_template(template["id"], {"env_vars": env} if env else None)
+        except db.UnknownAttachmentError:
+            return [Reply("That template needs an image that’s no longer available. Edit it from the dashboard.")]
+        except ValueError as exc:
+            return [Reply(str(exc))]
+        chat_store.set_watch(task_id, "queued", chat_id=chat_id)
+        ctx = chat_store.load_context(chat_id)
+        ctx["last_task_id"] = task_id
+        chat_store.save_context(chat_id, ctx)
+        return [Reply(
+            f"🔁 Ran template “{esc(template['name'])}” → queued as #{task_id}.",
+            [[self._btn(chat_id, "Cancel", do="stop_ask", task=task_id)]],
+        )]
+
+    def _toggle_schedule(self, chat_id: str, name: str) -> list[Reply]:
+        schedule = next((s for s in db.list_schedules() if s["name"] == name), None)
+        if not schedule:
+            return [Reply(f"I don’t have a schedule called “{esc(name)}”.")]
+        db.update_schedule(schedule["id"], enabled=not schedule["enabled"])
+        word = "enabled" if not schedule["enabled"] else "disabled"
+        return [Reply(f"Schedule “{esc(name)}” {word}.")]
 
     # ------------------------------------------------------------ stop
 
@@ -844,7 +992,8 @@ class Conversation:
         task = db.get_task_by_id(ctx["last_task_id"]) if _fresh(ctx) and ctx.get("last_task_id") else None
         if not task or not (intent.project or intent.session or intent.agent):
             return self._switch(chat_id, ctx, intent)     # nothing to redo: just change the context
-        draft = {"prompt": task["command"], "agent": intent.agent or task["agent"]}
+        draft = {"prompt": task["command"], "agent": intent.agent or task["agent"],
+                 "images": [a["id"] for a in db.get_task_attachments(task["id"])]}
         if intent.project:
             draft["project"] = intent.project
         elif intent.session:
@@ -947,6 +1096,19 @@ def _fresh(ctx: dict) -> bool:
 def views_plain(text: str) -> str:
     """A question's wording without markup, for the resolver's context."""
     return re.sub(r"<[^>]+>", "", text)
+
+
+def next_run_label(value: str | None) -> str:
+    if not value:
+        return "—"
+    try:
+        stamp = datetime.strptime(value, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+        seconds = (datetime.now(timezone.utc) - stamp).total_seconds()
+        if seconds > 0:
+            return f"{int(seconds // 60)}m ago"
+        return stamp.strftime("%b %d, %H:%M")
+    except ValueError:
+        return value
 
 
 def _listing(ctx: dict) -> dict:

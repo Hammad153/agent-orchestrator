@@ -39,8 +39,11 @@
       {% set nav = [
         ('overview', '/', 'Overview', 'i-overview', ['overview']),
         ('tasks', '/tasks', 'Tasks', 'i-tasks', ['tasks', 'task']),
+        ('templates', '/templates', 'Templates', 'i-terminal', ['templates']),
+        ('schedules', '/schedules', 'Schedules', 'i-clock', ['schedules']),
         ('sessions', '/sessions', 'Sessions', 'i-sessions', ['sessions', 'session']),
         ('agents', '/agents', 'Agents', 'i-agents', ['agents']),
+        ('audit', '/audit', 'Audit log', 'i-terminal', ['audit']),
       ] %}
       {% for key, href, label, icon, pages in nav %}
       <a class="nav-item" href="{{ href }}" data-nav="{{ key }}" {% if page in pages %}aria-current="page"{% endif %}>
@@ -80,6 +83,10 @@
           <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"/></svg>
           <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"/></svg>
         </button>
+        <form class="logout-form" method="post" action="/logout">
+          <input type="hidden" name="csrf_token" value="{{ session.get('csrf_token', '') }}">
+          <button class="btn" type="submit">Sign out</button>
+        </form>
         <button class="btn btn-primary topbar-new" type="button" data-new-task>
           <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg><span>New task</span>
         </button>
@@ -99,6 +106,12 @@
   <a class="tab" href="/tasks" {% if page in ['tasks', 'task'] %}aria-current="page"{% endif %}>
     <svg class="icon" aria-hidden="true"><use href="#i-tasks"/></svg><span>Tasks</span>
   </a>
+  <a class="tab" href="/templates" {% if page == 'templates' %}aria-current="page"{% endif %}>
+    <svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg><span>Templates</span>
+  </a>
+  <a class="tab" href="/schedules" {% if page == 'schedules' %}aria-current="page"{% endif %}>
+    <svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg><span>Schedules</span>
+  </a>
   <button class="tab tab-new" type="button" data-new-task aria-label="New task">
     <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>
   </button>
@@ -107,6 +120,9 @@
   </a>
   <a class="tab" href="/agents" {% if page == 'agents' %}aria-current="page"{% endif %}>
     <svg class="icon" aria-hidden="true"><use href="#i-agents"/></svg><span>Agents</span>
+  </a>
+  <a class="tab" href="/audit" {% if page == 'audit' %}aria-current="page"{% endif %}>
+    <svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg><span>Audit</span>
   </a>
 </nav>
 
@@ -126,6 +142,7 @@
 <div class="toasts" id="toasts" role="status" aria-live="polite"></div>
 
 <script id="boot" type="application/json">{{ boot|tojson }}</script>
+<meta name="csrf-token" content="{{ session.get('csrf_token', '') }}">
 <script type="module" src="{{ url_for('static', filename='js/pages/' ~ page ~ '.js') }}"></script>
 </body>
 </html>

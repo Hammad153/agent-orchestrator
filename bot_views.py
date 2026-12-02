@@ -92,8 +92,14 @@ def run_time(task: dict, now: datetime | None = None) -> str | None:
     return duration((ended - started).total_seconds())
 
 
+def image_count(count: int) -> str:
+    return f"{count} image{'' if count == 1 else 's'}"
+
+
 def _where(task: dict, project: str | None) -> list[str]:
     lines = [f"<b>Task:</b> {esc(title(task))}"]
+    if task.get("attachment_count"):
+        lines.append(f"📎 {image_count(task['attachment_count'])} attached")
     if project:
         lines.append(f"<b>Project:</b> {esc(project)}")
     if task.get("session_id"):
@@ -256,7 +262,11 @@ HELP_TEXT = (
     "• <i>Show my sessions</i> — then <i>continue the second one</i>\n"
     "• <i>What did it say?</i>\n"
     "• <i>Stop the current task</i>\n"
+    "• <i>What are my templates / schedules?</i>\n"
+    "• <i>Retry the failed tasks.</i>\n"
     "• <i>Add a project called IngestLMS at /home/me/ingestlms</i>\n\n"
+    "📎 Send one or more images with your request as the caption (or send them first, then say what to do) "
+    "and the agent gets them too.\n\n"
     "I remember the project, session and agent we’re working with, and I’ll ask when something is unclear.\n\n"
-    "The original commands still work: /task /sessions /status /processes /register /check /done /stop /agents"
+    "The original commands still work: /task /sessions /status /processes /register /check /done /stop /agents /templates /schedules"
 )

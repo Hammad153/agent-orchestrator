@@ -83,10 +83,14 @@ Your `.env` should look like:
 
 ```
 TELEGRAM_BOT_TOKEN=123456789:ABCdefGHIjklMNOpqrsTUVwxyz
-DASHBOARD_PASSWORD=your-strong-password-here
+DASHBOARD_USERNAME=admin
+DASHBOARD_PASSWORD_HASH=your-scrypt-hash
+FLASK_SECRET_KEY=your-long-random-secret
 ```
 
-> ⚠️ **Never share your `.env` file.** It contains your bot token and dashboard password.
+After installing dependencies, generate a password hash with `make generate-password` (it will prompt you for the password) and put its output in `DASHBOARD_PASSWORD_HASH` in your `.env`. Set `FLASK_SECRET_KEY` to a persistent random value (for example, `python3 -c 'import secrets; print(secrets.token_hex(32))'`). Existing installs can temporarily keep `DASHBOARD_PASSWORD`; the app hashes it at startup, and you can remove it after provisioning the hash. The configured username must match exactly (apart from surrounding whitespace). Set `DASHBOARD_COOKIE_SECURE=true` when TLS terminates before Flask; direct HTTPS requests are detected automatically.
+
+> ⚠️ **Never share your `.env` file.** It contains your bot token and authentication secrets.
 
 ### Install Python dependencies
 
@@ -201,7 +205,7 @@ You should see:
  * Running on http://0.0.0.0:5000
 ```
 
-Open `http://<your-tailscale-ip>:5000` on your phone's browser. Log in with username (anything) and the `DASHBOARD_PASSWORD` from `.env`.
+Open `http://<your-tailscale-ip>:5000` on your phone's browser. Sign in with `DASHBOARD_USERNAME` and the password used to generate `DASHBOARD_PASSWORD_HASH`.
 
 ---
 
@@ -520,7 +524,7 @@ Now you can assign new tasks to it:
 
 ## Web dashboard
 
-Open `http://<ip>:5000` and sign in (any username, `DASHBOARD_PASSWORD` as the password). It works on desktop and phone, in dark or light theme, and refreshes itself — every 2.5s while something is queued or running, every 8s when idle.
+Open `http://<ip>:5000` and sign in with the configured `DASHBOARD_USERNAME` and password. It works on desktop and phone, in dark or light theme, and refreshes itself — every 2.5s while something is queued or running, every 8s when idle.
 
 | Page | What it's for |
 |------|---------------|
@@ -536,15 +540,32 @@ Press **New task** (or `C`) anywhere. Enter a command or prompt, pick an agent, 
 
 `/?new=1&agent=claude&session=my-project` opens the composer prefilled — handy as a phone home-screen bookmark.
 
+### Attaching images
+
+In the composer, **Attach images** lets you pick files; you can also paste an image into the prompt box or drop files onto the dialog. Up to 10 images per task, 10 MB each, PNG / JPEG / GIF / WebP. They show on the task's page, and **Run again** carries them over.
+
+In Telegram, send a photo (or several as an album, or images as files) with your request as the caption — a plain sentence or `/task claude …`. Images sent without a caption are held for 15 minutes and go with the next task you ask for.
+
+How the agent receives them:
+
+| Agent | How |
+|-------|-----|
+| `codex` | As real attachments (`--image <file>`) |
+| `opencode` | As real attachments (`--file <file>`) |
+| `claude` | The file paths are added to the prompt and Claude opens them with its Read tool |
+| `shell`, `python` | Not supported — these run their text literally, so the attach control is hidden and the API refuses |
+
+Every agent prompt also gets a short note listing the saved file paths. Images are stored in `attachments/` (override with `ATTACHMENTS_DIR`), are served only behind the dashboard password, and are deleted from disk when their task or session is deleted. An upload that is never queued is removed after 24 hours.
+
 ### Task actions
 
 | Action | What it does |
 |--------|--------------|
 | **Follow up** | Queues a new task linked to this one (`parent_task_id`), starting from the same agent, session and directory |
-| **Run again** | Opens the composer with the same command, agent, session, directory and environment |
+| **Run again** | Opens the composer with the same command, agent, session, directory, environment and images |
 | **Mark done** | Marks a task completed by hand, replacing its recorded output |
 | **Cancel** | Removes a queued task from the queue, or terminates the agent process of a running one. Changes already made on disk stay |
-| **Delete** (task) | On a task's page, or the trash icon on any task row. Removes that one task; its session and the session's other tasks stay. Refused while it is running. Follow-ups are kept and re-attached to the deleted task's parent |
+| **Delete** (task) | On a task's page, or the trash icon on any task row. Removes that one task and its images; its session and the session's other tasks stay. Refused while it is running. Follow-ups are kept and re-attached to the deleted task's parent |
 | **Delete session** | On a session's page or the Sessions list. Permanently deletes every task in the session (prompts and results). Refused while a task in it is running; queued tasks are removed and never run. Files agents changed on disk are untouched |
 
 ### Follow-up chains
@@ -633,7 +654,7 @@ sudo systemctl enable --now agent-orchestrator-bot
 
 ## Security checklist
 
-- [ ] `.env` contains a strong `DASHBOARD_PASSWORD` (not the default)
+- [ ] `.env` contains a strong password hash in `DASHBOARD_PASSWORD_HASH` and a persistent random `FLASK_SECRET_KEY`
 - [ ] `.env` is **not** committed to git (add it to `.gitignore`)
 - [ ] Tailscale is used for remote access (no open ports on your router)
 - [ ] `worker.py` is **not** run as root
@@ -649,6 +670,7 @@ sudo systemctl enable --now agent-orchestrator-bot
 __pycache__/
 *.pyc
 orchestrator.db
+attachments/
 ```
 
 ---
@@ -658,7 +680,7 @@ orchestrator.db
 | Problem | Fix |
 |---------|-----|
 | Bot doesn't respond | Make sure you sent `/start` to **your bot** (not BotFather) |
-| Dashboard asks for password | Enter username (anything) and `DASHBOARD_PASSWORD` from `.env` |
+| Dashboard asks for password | Sign in with `DASHBOARD_USERNAME` and the password used to create `DASHBOARD_PASSWORD_HASH` |
 | Task fails with "command not found" | Install the CLI for that agent (see Step 3) |
 | "Worker offline" in dashboard | The dashboard runs its own background worker; if it shows offline, restart `./run_dashboard.sh` |
 | Can't reach dashboard from phone | Use Tailscale IP (`tailscale ip -4`), not `localhost` |
@@ -669,6 +691,7 @@ orchestrator.db
 ```
 agent-orchestrator/
 ├── agents.py       # Agent adapter registry (shell, python, claude, codex, opencode)
+├── attachments.py  # Images attached to tasks: validation, storage, the note agents get
 ├── app.py          # Background worker loop for dashboard
 ├── bot.py          # Telegram transport: access control, duplicate protection, sending
 ├── conversation.py # Conversation engine: context, clarification, routing to actions
@@ -693,6 +716,7 @@ agent-orchestrator/
 ├── .env            # YOUR secrets — never share
 ├── requirements.txt
 ├── README.md
+├── attachments/    # Images attached to tasks (created automatically, git-ignored)
 └── orchestrator.db # SQLite database (created automatically)
 ```
 
@@ -704,4 +728,58 @@ This is a self-hosted tool. You run it on your own machine. If you encounter iss
 
 1. Check the terminal output of `worker.py` and `bot.py` for errors
 2. Verify the CLI binaries are installed (`which claude`, `which codex`, etc.)
-3. Make sure `.env` has the correct `TELEGRAM_BOT_TOKEN` and `DASHBOARD_PASSWORD`
+3. Make sure `.env` has the correct `TELEGRAM_BOT_TOKEN`, `DASHBOARD_USERNAME`, and `DASHBOARD_PASSWORD_HASH`
+
+## Reliability, scheduling & new capabilities
+
+Beyond the core task queue, the Orchestrator now includes:
+
+### Automatic retries with exponential backoff
+A task that fails for an infrastructure reason (the agent process vanishes, or a worker-internal error) is automatically retried with an exponentially growing delay, up to a configurable maximum (`default_max_retries`, default 3). A genuine task failure (a non-zero agent exit code, including a timeout) is not retried automatically — retry it manually from the dashboard or Telegram once you've fixed the problem. Retry counts and backoff delays are stored in SQLite and survive worker restarts.
+
+### Task priorities
+Tasks can be `low`, `normal` (the default) or `high`. Higher-priority tasks are selected first, FIFO within the same priority. Priority never bypasses a session or working-directory lock, so a high-priority task still waits its turn for its project.
+
+### Task templates
+Save frequently used tasks (command, agent, directory, environment, priority) as templates and run them again with optional overrides. Stored environment values are masked in listings so secrets are never echoed back.
+
+### Bulk operations
+From the Tasks page you can select multiple tasks and cancel, retry, mark done or delete them in one go. Destructive actions require confirmation, running tasks are stopped before deletion, and each operation is processed independently so partial failures are reported per task.
+
+### Cron scheduler
+Persistent schedules (name, cron expression, command, agent, directory, timezone, enabled flag) run tasks automatically. Each schedule computes its next run, and only one worker dispatches a given schedule at a time, so scheduled work is never enqueued twice. Schedules can be enabled, disabled, edited, deleted or run on demand from the dashboard or Telegram.
+
+### Task dependencies & conditional execution
+A task can depend on another and run only when its parent succeeds, only when it fails, or once it reaches any final state. Circular dependencies and self-dependencies are rejected, and a deleted parent never blocks a dependent forever.
+
+### Observability
+`GET /api/health` reports whether the dashboard is reachable and whether a worker is actually operational (separate concerns), plus queue depth, running/failed task counts and scheduler status. `GET /api/metrics` exposes task counts by state and agent, retry totals, average execution and queue wait times, and worker/scheduler info. Every important operation is written to a persistent audit log (`GET /api/audit`).
+
+Structured logging (JSON available via `ORCHESTRATOR_LOG_FORMAT=json`) replaces the old `print()` calls and includes task id, agent, worker id and duration in lifecycle logs.
+
+### Duplicate-worker protection
+The dashboard and the standalone worker now compete for a single database-backed queue lease with a short TTL, so only one process claims tasks and dispatches schedules at a time. Heartbeats are per-worker, and stale workers are detected and recovered.
+
+---
+
+## File layout
+
+```
+agent-orchestrator/
+├── agents.py       # Agent adapter registry (shell, python, claude, codex, opencode)
+├── attachments.py  # Images attached to tasks
+├── app.py          # Background worker loop for dashboard (leases the queue)
+├── audit trail     # Persistent audit log (GET /api/audit)
+├── bot.py          # Telegram transport (+ /templates, /schedules commands)
+├── conversation.py # Conversation engine (templates, schedules, retry failed)
+├── intents.py      # Message → validated intent (adds templates/schedules/retry)
+├── db.py           # SQLite queue + workers, leases, templates, schedules, audit
+├── dashboard.py    # Flask web dashboard (+ /api/health, /api/metrics)
+├── intents.py      # Message → validated intent (adds templates/schedules/retry)
+├── logging_config.py  # Structured logging (text or JSON)
+├── service.py      # Runs, stops, retries and dispatches tasks
+├── worker.py       # Standalone worker (leases the queue, dispatches schedules)
+├── templates/      # Page shells incl. templates.html, schedules.html, audit.html
+├── static/js/pages/templates.js, schedules.js, audit.js, tasks.js (bulk bar)
+├── tests/          # incl. tests/test_reliability.py
+├── ...
