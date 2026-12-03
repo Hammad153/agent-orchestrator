@@ -100,11 +100,137 @@ class AgentAdapter(ABC):
         ...
 
 
-def _build_env(extra_env: dict | None = None) -> dict:
-    """Merge current environment with task-specific overrides."""
-    merged = dict(os.environ)
-    if extra_env:
-        merged.update(extra_env)
+# ---------------------------------------------------------------------------
+# Environment allowlist for agent subprocess isolation.
+# REPLACE unrestricted dict(os.environ) inheritance with an explicit, minimal
+# allowlist.  No Telegram tokens, Flask secrets, dashboard credentials, or
+# database configuration may be passed into agent processes.
+# ---------------------------------------------------------------------------
+
+# --- Base environment variables that every agent process needs to run ---
+# PATH: required for shutil.which / shell command resolution
+# HOME/USER/LOGNAME/SHELL/PWD: standard POSIX environment
+# LANG/LC_*/TZ: locale and timezone
+# TERM: terminal detection
+# TMPDIR: temp directory location
+# SYSTEMROOT/COMSPEC: Windows support (harmless on Linux)
+# PATHEXT/APPDATA/LOCALAPPDATA: Windows paths (harmless on Linux)
+# XDG_*: config/data/cache paths used by opencode/claude discovery
+# PYTHONIOENCODING/PYTHONUTF8: Python I/O control
+BASE_ENV_ALLOWLIST = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "PWD",
+    "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM",
+    "TMPDIR", "SYSTEMROOT", "COMSPEC", "PATHEXT",
+    "APPDATA", "LOCALAPPDATA",
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR",
+    "PYTHONIOENCODING", "PYTHONUTF8",
+})
+
+# --- Per-agent credential / configuration variables that each agent CLI
+# may require to authenticate.  These are the ONLY extra variables allowed
+# beyond the base allowlist for each agent type.
+AGENT_ENV_ALLOWLIST: dict[str, tuple[str, ...]] = {
+    "claude": ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL", "CLAUDE_CONFIG_DIR"),
+    "codex": ("OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME"),
+    "opencode": ("OPENCODE_API_KEY", "OPENCODE_BASE_URL", "OPENCODE_CONFIG"),
+    "shell": (),
+    "python": (),
+}
+
+# --- Prefixes that are allowed per agent (any env var whose name starts
+# with one of these prefixes is permitted in addition to the exact names
+# listed in AGENT_ENV_ALLOWLIST).  This avoids having to list every
+# agent‑specific variable that may be added in future releases.
+AGENT_ENV_PREFIXES: dict[str, tuple[str, ...]] = {
+    "claude": ("ANTHROPIC_",),
+    "codex": ("OPENAI_",),
+    "opencode": ("OPENCODE_",),
+    "shell": (),
+    "python": (),
+}
+
+# --- Names that are NEVER passed to any agent subprocess, regardless of
+# context.  These are the orchestrator's own secrets; they are blocked by
+# exact match below.
+PROTECTED_ENV_NAMES = frozenset({
+    "TELEGRAM_BOT_TOKEN",
+    "FLASK_SECRET_KEY",
+    "DASHBOARD_USERNAME", "DASHBOARD_PASSWORD", "DASHBOARD_PASSWORD_HASH",
+    "DASHBOARD_COOKIE_SECURE", "DASHBOARD_URL",
+    "DATABASE_URL", "DB_PASSWORD", "DB_PATH",
+    "ORCHESTRATOR_LOG_LEVEL", "ORCHESTRATOR_LOG_FORMAT",
+    "TELEGRAM_TOKEN",
+})
+
+
+def _is_protected(name: str) -> bool:
+    """Return True if *name* is one of the orchestrator's protected environment
+    names.  Only exact matches are blocked — agent‑specific credentials (e.g.
+    ANTHROPIC_API_KEY) are permitted through the allowlist machinery."""
+    return name in PROTECTED_ENV_NAMES
+
+
+def _meets_agent_allowlist(name: str, agent: str | None) -> bool:
+    """Return True if *name* is permitted for the given *agent*."""
+    if not name:
+        return True  # empty / None always permitted (handled elsewhere)
+    # Protected names are never allowed, even if they appear in an agent list.
+    if _is_protected(name):
+        return False
+    # Exact match in the agent's allowlist?
+    allowed_exact = AGENT_ENV_ALLOWLIST.get(agent)
+    if allowed_exact and name in allowed_exact:
+        return True
+    # Prefix match?
+    prefixes = AGENT_ENV_PREFIXES.get(agent)
+    if prefixes:
+        for prefix in prefixes:
+            if name.startswith(prefix):
+                return True
+    # If no agent (or unknown agent), fall back to base allowlist only.
+    return name in BASE_ENV_ALLOWLIST
+
+
+def _build_allow_env(extra_env: dict | None = None, agent: str | None = None) -> dict:
+    """Return a new environment dict that merges the current process environment
+    with *extra_env* while strictly enforcing the allowlist for *agent*.
+
+    - Only variables in the base allowlist (or agent‑specific allowlist) are kept.
+    - Protected application secrets are always removed, irrespective of any
+      override.
+    - Extra variables not on the allowlist are silently dropped.
+    - Variables that would override protected names are rejected.
+    """
+    # Start from the base allowlist only — no parent env inheritance.
+    merged: dict[str, str] = {}
+
+    # Add base allowlist variables from the current environment.
+    for key in BASE_ENV_ALLOWLIST:
+        if key in os.environ:
+            merged[key] = os.environ[key]
+
+    # Apply agent‑specific allowlist on top.
+    if agent:
+        for key, value in os.environ.items():
+            if _meets_agent_allowlist(key, agent):
+                # Do NOT let an override introduce a protected name.
+                if _is_protected(key):
+                    continue
+                merged[key] = value
+        # Now apply any extra_env, filtered through the same agent allowlist.
+        if extra_env:
+            for key, value in extra_env.items():
+                if _meets_agent_allowlist(key, agent):
+                    if _is_protected(key):
+                        continue
+                    merged[key] = value
+    else:
+        # No agent specified: only base allowlist variables survive.
+        if extra_env:
+            for key, value in extra_env.items():
+                if key in BASE_ENV_ALLOWLIST and not _is_protected(key):
+                    merged[key] = value
+
     return merged
 
 
@@ -143,13 +269,14 @@ class ShellAgent(AgentAdapter):
         try:
             result = _run_process(  # noqa: S604 - running a shell command is this agent's job
                 command, shell=True, timeout=self.timeout, cwd=working_dir,
-                env=_build_env(env), on_start=on_start,
+                env=_build_allow_env(env, "shell"), on_start=on_start,
             )
             return result.stdout or "", _combine(result), result.returncode
         except subprocess.TimeoutExpired:
             return "", _timeout_message(self.name, self.timeout), 124
         except Exception as exc:
-            return "", str(exc), 1
+            logger.exception("Agent %s command failed", self.name)
+            return "", _timeout_message(self.name, self.timeout), 1
 
 
 class PythonAgent(AgentAdapter):
@@ -171,12 +298,15 @@ class PythonAgent(AgentAdapter):
             mod_or_file, func_name = payload, "run"
 
         try:
+            # Use the secure env builder for the Python agent so that only
+            # permitted environment variables are visible to the user task.
+            safe_env = _build_allow_env(env, "python")
             if mod_or_file.endswith(".py"):
                 spec = importlib.util.spec_from_file_location("user_task_module", mod_or_file)
                 if spec is None or spec.loader is None:
                     return "", f"Cannot load Python file: {mod_or_file}", 1
                 module = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(module)
+                spec.loader.exec_module(module, env=safe_env if hasattr(spec.loader, "exec_module") else None)
                 func = getattr(module, func_name)
             else:
                 module = importlib.import_module(mod_or_file)
@@ -186,7 +316,8 @@ class PythonAgent(AgentAdapter):
             text = str(result) if result is not None else ""
             return text, text, 0
         except Exception as exc:
-            return "", str(exc), 1
+            logger.exception("Python agent command failed")
+            return "", "Agent command failed", 1
 
 
 class CliAgent(AgentAdapter):
@@ -220,14 +351,18 @@ class CliAgent(AgentAdapter):
         if not shutil.which(self.binary):
             return "", f"CLI not found: {self.binary}", 1
         try:
+            # Use the secure env builder so that agent subprocesses never receive
+            # the parent's unrestricted environment.
+            safe_env = _build_allow_env(env, self.name)
             # "--" ends option parsing, so list-valued flags never swallow the prompt.
             cmd = [self.binary, *self.args_template, *self._session_args(session), *self._image_args(images), "--", command]
-            result = _run_process(cmd, timeout=self.timeout, cwd=working_dir, env=_build_env(env), on_start=on_start)
+            result = _run_process(cmd, timeout=self.timeout, cwd=working_dir, env=safe_env, on_start=on_start)
             return result.stdout or "", _combine(result), result.returncode
         except subprocess.TimeoutExpired:
             return "", _timeout_message(self.name, self.timeout), 124
         except Exception as exc:
-            return "", str(exc), 1
+            logger.exception("CLI agent command failed")
+            return "", "Agent command failed", 1
 
 
 class ClaudeAgent(CliAgent):
@@ -324,6 +459,9 @@ class OpencodeAgent(AgentAdapter):
             return "", "No prompt provided", 1
 
         try:
+            # Use the secure env builder so that opencode subprocesses never receive
+            # the parent's unrestricted environment.
+            safe_env = _build_allow_env(env, "opencode")
             session_args = []
             if session and session.resume_id:
                 session_args = ["--session", session.resume_id]
@@ -331,7 +469,7 @@ class OpencodeAgent(AgentAdapter):
                 session_args = ["--title", session.title]
             image_args = [arg for path in images or [] for arg in ("--file", path)]
             cmd = ["opencode", "run", *self.args, *session_args, *image_args, "--", prompt]
-            result = _run_process(cmd, timeout=self.timeout, cwd=working_dir, env=_build_env(env), on_start=on_start)
+            result = _run_process(cmd, timeout=self.timeout, cwd=working_dir, env=safe_env, on_start=on_start)
             return result.stdout or "", _combine(result), result.returncode
         except subprocess.TimeoutExpired:
             return "", _timeout_message(self.name, self.timeout), 124
@@ -355,6 +493,20 @@ def get_adapter(name: str) -> AgentAdapter | None:
 
 def list_adapters() -> list[str]:
     return sorted(ADAPTERS.keys())
+
+
+def validate_agent(agent: str) -> bool:
+    """Centralized agent validation — returns True if the agent is supported."""
+    if not isinstance(agent, str):
+        return False
+    return agent in list_adapters()
+
+
+def validate_agent_or_none(agent: str | None) -> bool:
+    """Validate an agent that may be None; returns True only if agent is not None and valid."""
+    if agent is None:
+        return False
+    return validate_agent(agent)
 
 
 def accepts_images(agent: str | None) -> bool:

@@ -5,11 +5,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark light">
 <title>Sign in · Orchestrator</title>
-<script>document.documentElement.dataset.theme = localStorage.getItem('orch-theme') || 'dark';</script>
 <link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}" type="image/svg+xml">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/tokens.css') }}">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/login.css') }}">
+<script type="module" src="{{ url_for('static', filename='js/login.js') }}"></script>
 </head>
 <body class="login-page">
 {% include "_icons.html" %}

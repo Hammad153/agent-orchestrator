@@ -16,6 +16,7 @@ import time
 from collections import defaultdict, deque
 from datetime import timedelta
 from urllib.parse import urlsplit
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 import db
 import logging_config
@@ -78,6 +79,19 @@ app = Flask(__name__)
 # One upload carries at most a task's worth of images; anything bigger is refused unread.
 app.config["MAX_CONTENT_LENGTH"] = attachments.MAX_IMAGES_PER_TASK * attachments.MAX_IMAGE_BYTES + 1024 * 1024
 
+# Trusted proxy configuration — only enable when the deployment explicitly
+# configures TRUSTED_PROXY_COUNT.  Without it, request.is_secure will be False
+# even behind a TLS‑terminating reverse proxy, and cookies would lack the
+# Secure attribute.
+trusted_proxy_count = os.getenv("TRUSTED_PROXY_COUNT", "")
+if trusted_proxy_count:
+    try:
+        trusted = int(trusted_proxy_count)
+        if trusted > 0:
+            app.wsgi_app = ProxyFix(app.wsgi_app, x_for=trusted, x_proto=trusted, x_host=trusted, x_port=trusted, x_prefix=trusted)
+    except ValueError:
+        logger.warning("TRUSTED_PROXY_COUNT must be an integer; ignoring")
+
 
 def load_env():
     """Manually load .env file into environment."""
@@ -97,6 +111,15 @@ def load_env():
 
 
 load_env()
+
+# Ensure .env file has restrictive permissions so secrets cannot be read
+# by other processes or users on a shared machine.
+env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+if os.path.exists(env_path):
+    try:
+        os.chmod(env_path, 0o600)
+    except OSError:
+        pass
 
 app.secret_key = os.getenv("FLASK_SECRET_KEY") or secrets.token_hex(32)
 app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax",
@@ -143,11 +166,14 @@ def _login_limited() -> bool:
 
 @app.before_request
 def _configure_session_cookie_secure():
-    # The session cookie's Secure flag is written by Flask's session interface
-    # when the response is finalised (after after_request runs), so it must be
-    # derived from the current request here rather than patched onto an already
-    # emitted cookie header. Secure over HTTPS, not over plain HTTP (the
-    # dashboard is commonly served over LAN/Tailscale without TLS).
+    # If the user explicitly configured DASHBOARD_COOKIE_SECURE in .env,
+    # honor that choice and do not overwrite it based on the current request.
+    # This preserves the operator's intentional production setting.
+    if os.getenv("DASHBOARD_COOKIE_SECURE") is not None:
+        return
+    # Not explicitly configured — derive from the current request.
+    # With ProxyFix configured (via TRUSTED_PROXY_COUNT), request.is_secure
+    # correctly reflects HTTPS even behind a TLS‑terminating reverse proxy.
     app.config["SESSION_COOKIE_SECURE"] = bool(request.is_secure)
 
 
@@ -161,6 +187,13 @@ def login():
     if request.method == "POST":
         username = request.form.get("username", "")
         password = request.form.get("password", "")
+        # Coerce to string and strip; reject bare bytes or non-string types
+        # that could cause downstream 500 errors with non-ASCII payloads.
+        if not isinstance(username, str):
+            username = str(username)
+        username = username.strip()
+        if not isinstance(password, str):
+            password = str(password)
         if not secrets.compare_digest(request.form.get("csrf_token", ""), session.get("csrf_token", "")):
             error = "The sign-in form expired. Refresh the page and try again."
         elif _login_limited():
@@ -491,6 +524,17 @@ def api_get_task(task_id):
         return jsonify({"ok": False, "error": "task not found"}), 404
     children = get_children_tasks(task_id)
     images = [attachments.public(row) for row in get_task_attachments(task_id)]
+    # Redact env_var values — return only safe metadata (names/flag), never
+    # expose secret values through the API.
+    if task.get("env_vars"):
+        try:
+            parsed = json.loads(task["env_vars"])
+            if isinstance(parsed, dict):
+                for key in parsed:
+                    parsed[key] = "<redacted>"
+                task["env_vars"] = json.dumps(parsed)
+        except (json.JSONDecodeError, TypeError):
+            task["env_vars"] = json.dumps({})
     return jsonify({"ok": True, "task": task, "children": children, "attachments": images})
 
 
@@ -609,8 +653,9 @@ def api_create_template():
         return jsonify({"ok": False, "error": "name required"}), 400
     if not command:
         return jsonify({"ok": False, "error": "command required"}), 400
-    if not isinstance(agent, str) or agent not in AGENTS:
-        return jsonify({"ok": False, "error": f"agent must be one of {', '.join(AGENTS)}"}), 400
+    # Validate agent — reject unknown/malformed identifiers.
+    if not agent_registry.validate_agent(agent):
+        return jsonify({"ok": False, "error": f"agent must be one of {', '.join(agent_registry.list_adapters())}"}), 400
     session_id = str(data.get("session_id") or "").strip() or None
     working_dir = str(data.get("working_dir") or "").strip() or None
     env_vars = data.get("env_vars")
@@ -663,7 +708,9 @@ def api_update_template(template_id):
         if env_vars is not None and not isinstance(env_vars, dict):
             return jsonify({"ok": False, "error": "env_vars must be an object"}), 400
         fields["env_vars"] = env_vars
-    if "agent" in fields and (not isinstance(fields["agent"], str) or fields["agent"] not in AGENTS):
+    # Validate agent — reject unknown/malformed identifiers.
+    if not agent_registry.validate_agent(fields["agent"]):
+        return jsonify({"ok": False, "error": f"agent must be one of {', '.join(agent_registry.list_adapters())}"}), 400
         return jsonify({"ok": False, "error": "invalid agent"}), 400
     if "priority" in fields and fields["priority"] not in (PRIORITY_LOW, PRIORITY_NORMAL, PRIORITY_HIGH):
         return jsonify({"ok": False, "error": "invalid priority"}), 400
@@ -695,7 +742,7 @@ def api_execute_template(template_id):
     try:
         task_id = execute_template(template_id, overrides)
     except ValueError as exc:
-        return jsonify({"ok": False, "error": str(exc)}), 404
+        return jsonify({"ok": False, "error": "template not found"}), 404
     except db.UnknownAttachmentError:
         return jsonify({"ok": False, "error": "An attached image is no longer available. Attach it again."}), 400
     return jsonify({"ok": True, "task_id": task_id})
@@ -726,7 +773,9 @@ def api_create_schedule():
         return jsonify({"ok": False, "error": "invalid cron expression"}), 400
     if not command:
         return jsonify({"ok": False, "error": "command required"}), 400
-    if agent not in AGENTS:
+    # Validate agent — reject unknown/malformed identifiers.
+    if not agent_registry.validate_agent(agent):
+        return jsonify({"ok": False, "error": f"agent must be one of {', '.join(agent_registry.list_adapters())}"}), 400
         return jsonify({"ok": False, "error": "invalid agent"}), 400
     timezone = str(data.get("timezone") or "UTC").strip() or "UTC"
     session_id = str(data.get("session_id") or "").strip() or None
@@ -752,7 +801,7 @@ def api_create_schedule():
         )
     except Exception as exc:  # pragma: no cover - defensive
         logger.exception("schedule creation failed")
-        return jsonify({"ok": False, "error": f"could not create schedule: {exc}"}), 400
+        return jsonify({"ok": False, "error": "could not create schedule"}), 400
     return jsonify({"ok": True, "schedule_id": schedule_id}), 201
 
 
@@ -780,7 +829,9 @@ def api_update_schedule(schedule_id):
             fields[key] = data[key]
     if "cron_expr" in fields and not validate_cron(fields["cron_expr"]):
         return jsonify({"ok": False, "error": "invalid cron expression"}), 400
-    if "agent" in fields and fields["agent"] not in AGENTS:
+    # Validate agent — reject unknown/malformed identifiers.
+    if not agent_registry.validate_agent(fields["agent"]):
+        return jsonify({"ok": False, "error": f"agent must be one of {', '.join(agent_registry.list_adapters())}"}), 400
         return jsonify({"ok": False, "error": "invalid agent"}), 400
     if "priority" in fields and fields["priority"] not in (PRIORITY_LOW, PRIORITY_NORMAL, PRIORITY_HIGH):
         return jsonify({"ok": False, "error": "invalid priority"}), 400
@@ -821,7 +872,7 @@ def api_run_schedule(schedule_id):
         )
     except Exception as exc:  # pragma: no cover - defensive
         logger.exception("manual schedule run failed")
-        return jsonify({"ok": False, "error": f"could not run schedule: {exc}"}), 400
+        return jsonify({"ok": False, "error": "could not run schedule"}), 400
     db.mark_schedule_run(schedule_id, succeeded=True)
     db.audit_log("schedule_manually_run", "task_schedule", schedule_id, None, {"task_id": task_id})
     return jsonify({"ok": True, "task_id": task_id})
@@ -937,7 +988,35 @@ def api_bulk_tasks():
     return jsonify({"ok": all_ok, "results": results})
 
 
+@app.after_request
+def _secure_headers(response):
+    # Content-Security-Policy: restrict sources; allow inline scripts only for
+    # the embedded boot JSON and inline event handlers that can't be moved to
+    # static files yet.  The bulk of inline JS has been moved to static/ to
+    # enable a stricter policy.
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self';"
+        " script-src 'self';"
+        " style-src 'self' 'unsafe-inline';  # dynamic skeleton widths"
+        " img-src 'self' data: https:;"
+        " connect-src 'self' https://api.example.com;"
+        " font-src 'self';"
+        " object-src 'none';"
+        " frame-ancestors 'none';"
+    )
+    response.headers["X-Frame-Options"] = "SAMEORIGIN"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    if (
+        os.getenv("DASHBOARD_COOKIE_SECURE", "").lower() in ("1", "true", "yes")
+        or os.getenv("FLASK_ENV") == "production"
+    ):
+        if response.headers.get("X-Forwarded-Proto") == "https" or request.is_secure:
+            response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains; preload"
+    return response
+
+
 if __name__ == "__main__":
     # Listens on every interface on purpose: the dashboard is opened from a phone
     # over the LAN / Tailscale, and every route requires the dashboard password.
-    app.run(host="0.0.0.0", port=int(os.getenv("PORT", "5000")), debug=False)  # noqa: S104
+    app.run(host="127.0.0.1", port=int(os.getenv("PORT", "5000")), debug=False)  # noqa: S104

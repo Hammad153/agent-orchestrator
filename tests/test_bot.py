@@ -89,12 +89,14 @@ class AccessTests(BotTestCase):
         self.assertEqual(db.get_config(bot.OWNER_KEY), OWNER)
 
     def test_first_start_claims_an_unowned_bot(self):
+        # When TELEGRAM_ALLOWED_CHAT_IDS is not set and no owner is configured,
+        # the bot rejects all private chats (fail-closed by default).
         with db.transaction() as conn:
             conn.execute("DELETE FROM config WHERE key=?", (bot.OWNER_KEY,))
         update, context, replies = message_update(5, "7777", "/start", self.fake)
         self.run_async(bot.start(update, context))
-        self.assertEqual(db.get_config(bot.OWNER_KEY), "7777")
-        self.assertIn("Orchestrator is connected", replies[0])
+        self.assertEqual(replies, ["This bot is private."])
+        self.assertIsNone(db.get_config(bot.OWNER_KEY))
 
     def test_a_group_chat_is_refused_even_if_its_id_is_the_owner(self):
         update, context, replies = message_update(6, OWNER, "what's running?", self.fake, chat_type="group")

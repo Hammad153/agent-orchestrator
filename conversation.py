@@ -878,8 +878,8 @@ class Conversation:
             task_id = db.execute_template(template["id"], {"env_vars": env} if env else None)
         except db.UnknownAttachmentError:
             return [Reply("That template needs an image that’s no longer available. Edit it from the dashboard.")]
-        except ValueError as exc:
-            return [Reply(str(exc))]
+        except ValueError:
+            return [Reply("Invalid input format. Please check your request and try again.")]
         chat_store.set_watch(task_id, "queued", chat_id=chat_id)
         ctx = chat_store.load_context(chat_id)
         ctx["last_task_id"] = task_id

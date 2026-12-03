@@ -30,7 +30,7 @@ from telegram.ext import (
 import attachments
 import bot_views as views
 import chat_store
-from agents import list_adapters
+from agents import list_adapters, validate_agent, validate_agent_or_none
 from conversation import Conversation, Reply
 import service
 from db import complete_task, get_all_sessions, get_config, get_task_by_id, init_db, is_session_busy
@@ -370,12 +370,17 @@ def _parse_task(text: str):
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """First /start claims the bot for that chat; after that only allowed chats get in."""
+    """Entry point when a private chat starts the bot.
+    
+    Access is fail-closed: if TELEGRAM_ALLOWED_CHAT_IDS is not configured
+    and no owner has been explicitly set, all private chats are rejected.
+    """
     chat = update.effective_chat
     chat_id = _chat_id(update)
     chat_type = getattr(chat, "type", None)
-    if chat_type == "private" and not _allowed_chats() and chat_store.claim_owner(OWNER_KEY, chat_id):
-        logger.warning("Chat %s claimed this bot as its owner", chat_id)
+    if chat_type == "private" and not _allowed_chats():
+        await _reply(update, "This bot is private.")
+        return
     if not _is_allowed(chat_id, chat_type):
         await _reply(update, "This bot is private.")
         return
@@ -442,8 +447,8 @@ async def sessions_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not args:
         await _run(update, context, lambda: conversation.run_intent(chat_id, Intent("list_sessions")))
         return
-    if args[0] not in AGENTS:
-        await _run(update, context, lambda: conversation.run_intent(chat_id, Intent("session_details", session=args[0])))
+    if not validate_agent_or_none(args[0]):
+        await _reply(update, f"Unknown agent: {args[0]}. Available: {', '.join(AGENTS)}")
         return
     # /sessions <agent> [keyword] — the original filter form
     agent_filter, keyword = args[0], (args[1].lower() if len(args) > 1 else None)
@@ -591,6 +596,18 @@ def main():
     init_db()
     chat_store.init()
     application = build_application()
+    # Warn if access control is not configured — this is a security requirement.
+    owner = chat_store.get_config(OWNER_KEY) if hasattr(chat_store, "get_config") else None
+    # chat_store has get_config via db.get_config, but we check differently:
+    from db import get_config as db_get_config
+    configured_owner = db_get_config("telegram_chat_id")
+    configured_allowed = os.getenv("TELEGRAM_ALLOWED_CHAT_IDS", "").strip()
+    if not configured_allowed and not configured_owner:
+        logger.warning(
+            "TELEGRAM_ALLOWED_CHAT_IDS is not set and no owner is configured. "
+            "The bot will reject all private chats. Set TELEGRAM_ALLOWED_CHAT_IDS "
+            "with comma-separated chat IDs, or configure an owner explicitly."
+        )
     print("[Bot] Started. Listening for messages...")
     application.run_polling(allowed_updates=Update.ALL_TYPES)
 

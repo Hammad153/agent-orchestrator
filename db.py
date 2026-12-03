@@ -102,6 +102,21 @@ def init_db():
             conn.execute("ALTER TABLE tasks ADD COLUMN session_id TEXT")
         if "working_dir" not in cols:
             conn.execute("ALTER TABLE tasks ADD COLUMN working_dir TEXT")
+        # Set restrictive file permissions after ensuring the DB exists.
+        # SQLite creates the database file; we lock it down so unprivileged
+        # processes cannot read/write the data or the WAL/SHM files.
+        db_path = DB_PATH
+        try:
+            os.chmod(db_path, 0o600)
+        except OSError:
+            pass
+        # Also set permissions on WAL and SHM files if they exist.
+        for suffix in ("-wal", "-shm"):
+            w_path = db_path + suffix
+            try:
+                os.chmod(w_path, 0o600)
+            except OSError:
+                pass
         if "env_vars" not in cols:
             conn.execute("ALTER TABLE tasks ADD COLUMN env_vars TEXT")
         if "parent_task_id" not in cols:
