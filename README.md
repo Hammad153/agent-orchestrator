@@ -1,5 +1,7 @@
 # Local Agent Orchestrator
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 Run tasks on your machine through different AI agents (shell, Python, OpenCode, Claude Code, Codex), get notified when they finish, and assign new tasks remotely from your phone via **Telegram** or a **web dashboard**.
 
 Think of it as a personal, self-hosted "agent control center" that runs entirely on your machine — no cloud account required.
