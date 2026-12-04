@@ -43,7 +43,8 @@ Your Phone ──┬── Telegram bot ───► bot.py ──────�
 ## Prerequisites
 
 - A machine running Linux, macOS, or Windows (with WSL)
-- Python 3.8+
+- Python 3.12 or newer
+- `git`, `make`, and a C compiler toolchain where Python dependencies need building
 - A Telegram account
 - (Optional) Tailscale for secure remote access from outside your home network
 
@@ -64,20 +65,18 @@ Your Phone ──┬── Telegram bot ───► bot.py ──────�
 
 ---
 
-## Step 2: Clone and install
+## Step 2: Download and install
 
 ```bash
-# 1. Get the code
-git clone <your-repo-url> agent-orchestrator
+# Get the latest source from GitHub
+git clone https://github.com/Hammad153/agent-orchestrator.git
 cd agent-orchestrator
 
-# 2. Copy the environment example
-cp .env.example .env
-
-# 3. Edit .env and add your Telegram bot token
-#    Use nano, vim, or any text editor:
-nano .env
+# Create a virtual environment, install dependencies, and create .env
+make setup
 ```
+
+Alternatively, download and extract the ZIP from the repository's GitHub page, then run `make setup` in the extracted folder. Git is needed for the clone and update instructions below.
 
 Your `.env` should look like:
 
@@ -88,17 +87,31 @@ DASHBOARD_PASSWORD_HASH=your-scrypt-hash
 FLASK_SECRET_KEY=your-long-random-secret
 ```
 
-After installing dependencies, generate a password hash with `make generate-password` (it will prompt you for the password) and put its output in `DASHBOARD_PASSWORD_HASH` in your `.env`. Set `FLASK_SECRET_KEY` to a persistent random value (for example, `python3 -c 'import secrets; print(secrets.token_hex(32))'`). Existing installs can temporarily keep `DASHBOARD_PASSWORD`; the app hashes it at startup, and you can remove it after provisioning the hash. The configured username must match exactly (apart from surrounding whitespace). Set `DASHBOARD_COOKIE_SECURE=true` when TLS terminates before Flask; direct HTTPS requests are detected automatically.
+After `make setup`, edit `.env` and set your own Telegram token, dashboard username, and a persistent random `FLASK_SECRET_KEY` (for example, `python3 -c 'import secrets; print(secrets.token_hex(32))'`). The token is required to start the Telegram bot. Then run `make generate-password`; it prompts for a password and prints a scrypt hash. Copy that hash into `DASHBOARD_PASSWORD_HASH` in `.env`. The configured username must match exactly (apart from surrounding whitespace). Set `DASHBOARD_COOKIE_SECURE=true` when TLS terminates before Flask; direct HTTPS requests are detected automatically.
+
+The example values above are placeholders. Each installation needs its own bot token, dashboard credentials, and Flask secret. Never publish or share your `.env` file. The `.env`, database, attachments, and virtual environment are excluded from Git.
 
 > ⚠️ **Never share your `.env` file.** It contains your bot token and authentication secrets.
 
-### Install Python dependencies
+`make setup` creates `.venv`, installs the application dependencies, and copies `.env.example` to `.env` if one does not already exist. To do those steps manually instead:
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
+cp .env.example .env
 ```
+
+### Updating a source install
+
+Back up `orchestrator.db` before updating if you need to preserve task history and schedules. Stop the running services, then from the install directory:
+
+```bash
+git pull --ff-only
+.venv/bin/pip install -r requirements.txt
+```
+
+Restart the services with `make run`. Keep your existing `.env`; updates do not replace it. For a GitHub release, select the desired version under **Releases**, or check out its tag with `git checkout <version-tag>` instead of pulling the latest `main` branch.
 
 ---
 
